@@ -3,7 +3,7 @@ use crate::metadata::{EntryKind, HardlinkKey, MetadataSnapshot, metadata_snapsho
 use jwalk::WalkDir;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -12,6 +12,7 @@ type ScanPoolCache = Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>;
 
 mod hardlinks;
 use hardlinks::HardlinkSet;
+mod top_level;
 
 pub use crate::metadata::TopLevelMetadata;
 
@@ -119,271 +120,35 @@ impl Default for TopLevelScanSnapshot {
     }
 }
 
-#[derive(Default)]
-struct TopLevelScanState {
-    root: Aggregate,
-    children: HashMap<OsString, Aggregate>,
-    overflowed: bool,
-    top_entries: TopLevelMetadata,
-}
-
 /// Recursively aggregate only the root and its immediate children.
 ///
 /// Hard-link candidates are deduplicated independently inside each immediate
-/// child and globally for the root. This means a hard link present under two
-/// different children contributes to both child totals but only once to the
-/// root total.
+/// child and globally for the root.
 pub fn scan_top_level(request: &ScanRequest) -> TopLevelScanSnapshot {
-    scan_top_level_inner(request, false)
+    top_level::scan(request, false, top_level::ChildScope::All, None)
 }
 
-/// Collect the metadata needed to render immediate children without a second
-/// readdir/stat pass. Descendant metadata is still discarded as it is consumed.
+/// Retain immediate-child metadata without a second readdir/stat pass.
+/// The generic child-map contract includes files, symlinks and directories.
 pub fn scan_top_level_with_metadata(request: &ScanRequest) -> TopLevelScanSnapshot {
-    scan_top_level_inner(request, true)
+    top_level::scan(request, true, top_level::ChildScope::All, None)
 }
 
-fn scan_top_level_inner(request: &ScanRequest, retain_metadata: bool) -> TopLevelScanSnapshot {
-    let root = crate::path::full_path(&request.root);
-    if request.symlinks == SymlinkMode::DoNotFollow
-        && let Ok(metadata) = std::fs::symlink_metadata(&root)
-        && metadata.file_type().is_symlink()
-    {
-        let mut snapshot = TopLevelScanSnapshot::default();
-        let metadata = metadata_snapshot(&metadata);
-        snapshot.overflowed =
-            add_metadata_to_aggregate(&mut snapshot.root, &metadata, request, false, true);
-        return snapshot;
-    }
-    let state = Arc::new(Mutex::new(TopLevelScanState::default()));
-    let errors = Arc::new(AtomicU64::new(0));
-    let dedupe_sizes = request.size_mode != SizeMode::None
-        && request.hardlinks == HardlinkMode::DeduplicateCandidates;
-    let root_seen = dedupe_sizes.then(|| Arc::new(HardlinkSet::default()));
-    let child_seen =
-        dedupe_sizes.then(|| Arc::new(Mutex::new(HashMap::<OsString, Arc<HardlinkSet>>::new())));
-    let followed_dirs = (request.symlinks == SymlinkMode::Follow)
-        .then(|| Arc::new(Mutex::new(HashSet::<HardlinkKey>::new())));
-
-    if let Ok(metadata) = root_metadata(&root, request.symlinks) {
-        let metadata = metadata_snapshot(&metadata);
-        if metadata.kind == EntryKind::Directory
-            && let Some(seen) = followed_dirs.as_deref()
-        {
-            let _ = register_directory_identity(&metadata, seen);
-        }
-        if let Ok(mut state) = state.lock() {
-            state.overflowed |=
-                add_metadata_to_aggregate(&mut state.root, &metadata, request, false, true);
-        }
-    }
-
-    let callback_root = root.clone();
-    let callback_state = Arc::clone(&state);
-    let callback_errors = Arc::clone(&errors);
-    let callback_root_seen = root_seen.clone();
-    let callback_child_seen = child_seen.clone();
-    let callback_followed_dirs = followed_dirs.clone();
-    let callback_request = request.clone();
-    let max_depth = request.max_depth.unwrap_or(usize::MAX);
-    let walker = WalkDir::new(&root)
-        .sort(request.symlinks == SymlinkMode::Follow)
-        .skip_hidden(!request.show_hidden)
-        .follow_links(request.symlinks == SymlinkMode::Follow)
-        .max_depth(max_depth)
-        .parallelism(scan_parallelism(request))
-        .process_read_dir(move |depth, path, _state, children| {
-            let Some(depth) = depth else {
-                return;
-            };
-            let current_path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                callback_root.join(path)
-            };
-            let descendant_bucket = if depth == 0 {
-                None
-            } else {
-                current_path
-                    .strip_prefix(&callback_root)
-                    .ok()
-                    .and_then(|relative| relative.components().next())
-                    .and_then(|component| match component {
-                        Component::Normal(name) => Some(name.to_os_string()),
-                        _ => None,
-                    })
-            };
-            if depth != 0 && descendant_bucket.is_none() {
-                record_scan_error(&callback_errors);
-                return;
-            }
-
-            let mut root_delta = Aggregate::default();
-            let mut child_deltas = HashMap::<OsString, Aggregate>::new();
-            let mut descendant_delta = Aggregate::default();
-            let mut local_overflowed = false;
-            let mut top_entries = Vec::new();
-            // One child-set lookup per directory, not per hardlink candidate.
-            let mut descendant_seen = None;
-
-            for child in children.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
-                let mut metadata = None;
-                if depth == 0 && retain_metadata {
-                    match child.metadata() {
-                        Ok(value) => {
-                            metadata = Some(metadata_snapshot(&value));
-                            top_entries.push((child.file_name().to_os_string(), value));
-                        }
-                        Err(_) => {
-                            record_scan_error(&callback_errors);
-                            continue;
-                        }
-                    }
-                }
-                if child.file_type().is_dir()
-                    && let Some(seen) = callback_followed_dirs.as_deref()
-                {
-                    let value = match metadata
-                        .take()
-                        .map(Ok)
-                        .unwrap_or_else(|| child.metadata().map(|m| metadata_snapshot(&m)))
-                    {
-                        Ok(metadata) => metadata,
-                        Err(_) => {
-                            record_scan_error(&callback_errors);
-                            child.read_children_path = None;
-                            continue;
-                        }
-                    };
-                    if !register_directory_identity(&value, seen) {
-                        child.read_children_path = None;
-                        continue;
-                    }
-                    metadata = Some(value);
-                }
-                if callback_request.size_mode != SizeMode::None && metadata.is_none() {
-                    metadata = match child.metadata() {
-                        Ok(metadata) => Some(metadata_snapshot(&metadata)),
-                        Err(_) => {
-                            record_scan_error(&callback_errors);
-                            continue;
-                        }
-                    };
-                }
-
-                let kind = metadata
-                    .as_ref()
-                    .map(|metadata| metadata.kind)
-                    .unwrap_or_else(|| EntryKind::from_file_type(child.file_type()));
-                let owned_bucket = descendant_bucket
-                    .is_none()
-                    .then(|| child.file_name().to_os_string());
-                let (root_includes_size, child_includes_size) = metadata
-                    .as_ref()
-                    .map(|metadata| {
-                        if metadata.is_hardlink_candidate()
-                            && metadata.kind != EntryKind::Directory
-                            && descendant_seen.is_none()
-                            && let Some(bucket) = descendant_bucket.as_ref()
-                        {
-                            descendant_seen =
-                                child_hardlink_set(bucket, callback_child_seen.as_deref());
-                        }
-                        (
-                            include_hardlink_size(
-                                metadata,
-                                callback_request.hardlinks,
-                                callback_root_seen.as_deref(),
-                            ),
-                            include_hardlink_size(
-                                metadata,
-                                callback_request.hardlinks,
-                                descendant_seen.as_deref(),
-                            ),
-                        )
-                    })
-                    .unwrap_or((false, false));
-
-                let child_includes_size = if depth == 0 {
-                    // Immediate files belong to distinct child totals. There is
-                    // nothing to deduplicate within that single-entry bucket.
-                    metadata.is_some()
-                } else {
-                    child_includes_size
-                };
-
-                local_overflowed |= add_entry_to_aggregate(
-                    &mut root_delta,
-                    kind,
-                    metadata.as_ref(),
-                    &callback_request,
-                    true,
-                    root_includes_size,
-                );
-                let child_delta = if descendant_bucket.is_some() {
-                    &mut descendant_delta
-                } else {
-                    child_deltas
-                        .entry(owned_bucket.expect("root entry owns its bucket"))
-                        .or_default()
-                };
-                local_overflowed |= add_entry_to_aggregate(
-                    child_delta,
-                    kind,
-                    metadata.as_ref(),
-                    &callback_request,
-                    depth != 0,
-                    child_includes_size,
-                );
-            }
-
-            if let Ok(mut state) = callback_state.lock() {
-                state.top_entries.extend(top_entries);
-                state.overflowed |= local_overflowed;
-                state.overflowed |= merge_aggregate(&mut state.root, &root_delta);
-                if let Some(name) = descendant_bucket {
-                    let aggregate = state.children.entry(name).or_default();
-                    state.overflowed |= merge_aggregate(aggregate, &descendant_delta);
-                }
-                for (name, delta) in child_deltas {
-                    let aggregate = state.children.entry(name).or_default();
-                    state.overflowed |= merge_aggregate(aggregate, &delta);
-                }
-            }
-        });
-
-    for result in walker {
-        match result {
-            Ok(entry) => {
-                if entry.read_children_error.is_some() {
-                    record_scan_error(&errors);
-                }
-            }
-            Err(_) => record_scan_error(&errors),
-        }
-    }
-
-    let error_count = errors.load(Ordering::Relaxed);
-    let state = match Arc::try_unwrap(state) {
-        Ok(state) => state.into_inner().unwrap_or_default(),
-        Err(state) => state
-            .lock()
-            .map(|state| TopLevelScanState {
-                root: state.root.clone(),
-                children: state.children.clone(),
-                overflowed: state.overflowed,
-                top_entries: state.top_entries.clone(),
-            })
-            .unwrap_or_default(),
-    };
-    TopLevelScanSnapshot {
-        root: state.root,
-        children: state.children,
-        complete: error_count == 0,
-        errors: error_count,
-        overflowed: state.overflowed,
-        top_entries: retain_metadata.then_some(state.top_entries),
-    }
+/// Listing-specific scan: retain every immediate entry's live metadata, but
+/// build recursive aggregate buckets only for directories. File and symlink
+/// sizes are already available in that metadata and still contribute to root
+/// totals. `root_metadata` must describe this invocation's resolved root under
+/// the request's symlink policy; it is never cached across invocations.
+pub fn scan_top_level_directory_listing(
+    request: &ScanRequest,
+    root_metadata: &std::fs::Metadata,
+) -> TopLevelScanSnapshot {
+    top_level::scan(
+        request,
+        true,
+        top_level::ChildScope::Directories,
+        Some(root_metadata),
+    )
 }
 
 fn record_scan_error(errors: &AtomicU64) {
@@ -454,19 +219,6 @@ fn include_hardlink_size(
         return true;
     };
     seen.insert(key)
-}
-
-fn child_hardlink_set(
-    child: &OsString,
-    seen: Option<&Mutex<HashMap<OsString, Arc<HardlinkSet>>>>,
-) -> Option<Arc<HardlinkSet>> {
-    let mut seen = seen?.lock().ok()?;
-    if let Some(value) = seen.get(child) {
-        return Some(Arc::clone(value));
-    }
-    let value = Arc::new(HardlinkSet::default());
-    seen.insert(child.clone(), Arc::clone(&value));
-    Some(value)
 }
 
 fn add_metadata_to_aggregate(
@@ -772,7 +524,7 @@ mod tests {
         assert!(plain.top_entries.is_none());
         let listing = scan_top_level_with_metadata(&request);
         assert!(listing.complete);
-        assert_eq!(listing.root.files, 2);
+        assert_eq!(listing.root.files, 2, "{listing:?}");
         let entries = listing.top_entries.unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(
@@ -842,18 +594,12 @@ mod tests {
         assert_eq!(merged.logical_size, u64::MAX);
         assert_eq!(merged.dirs, u64::MAX);
 
-        let state = TopLevelScanState {
+        let snapshot = TopLevelScanSnapshot {
             root: merged,
             children: HashMap::new(),
-            overflowed: overflowed || source.overflowed,
-            top_entries: Vec::new(),
-        };
-        let snapshot = TopLevelScanSnapshot {
-            root: state.root,
-            children: state.children,
             complete: true,
             errors: 0,
-            overflowed: state.overflowed,
+            overflowed: overflowed || source.overflowed,
             top_entries: None,
         };
         assert!(snapshot.overflowed);

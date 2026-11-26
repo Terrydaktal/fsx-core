@@ -9,6 +9,13 @@ use std::ffi::OsString;
 #[cfg(feature = "index")]
 use std::path::{Component, Path};
 
+#[cfg(feature = "index")]
+mod listing;
+#[cfg(feature = "index")]
+mod requested;
+#[cfg(feature = "index")]
+pub use requested::query_recursive_roots;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexFreshness {
     pub root: PathBuf,
@@ -106,6 +113,28 @@ pub fn query_recursive_listing(
 }
 
 #[cfg(feature = "index")]
+/// Listing variant for invocation-local, already resolved root facts.
+/// `root` must be an absolute canonical directory path and `root_metadata` must
+/// be its freshly read metadata. Descendant metadata and index freshness are
+/// still checked by this function; these facts must not be cached between runs.
+pub fn query_recursive_listing_prepared(
+    root: &Path,
+    root_metadata: &std::fs::Metadata,
+    dedupe_hardlinks: bool,
+    require_sizes: bool,
+) -> Option<(RecursiveStatsBatch, crate::metadata::TopLevelMetadata)> {
+    let mut entries = Vec::new();
+    let stats = query_recursive_stats_canonical(
+        root,
+        root_metadata,
+        dedupe_hardlinks,
+        require_sizes,
+        Some(&mut entries),
+    )?;
+    Some((stats, entries))
+}
+
+#[cfg(all(test, feature = "index"))]
 const CHILD_STATS_QUERY: &str = "WITH subtree AS (
     SELECT CASE WHEN d.path = ?1 THEN '' ELSE substr(d.path, length(?2) + 1) END AS relative,
            s.allocated_size, s.files, s.dirs, s.missing_sizes, s.missing_hardlink_metadata
@@ -123,32 +152,71 @@ fn query_recursive_stats_batch_with_metrics(
     root: &Path,
     dedupe_hardlinks: bool,
     require_sizes: bool,
-    mut top_entries: Option<&mut crate::metadata::TopLevelMetadata>,
+    top_entries: Option<&mut crate::metadata::TopLevelMetadata>,
 ) -> Option<RecursiveStatsBatch> {
     let root = std::fs::canonicalize(root).ok()?;
-    let root_key = crate::path::encode_lossless_path(&root);
-    let prefix = if root_key == "/" {
-        "/".to_string()
-    } else {
-        format!("{root_key}/")
-    };
-    let prefix_end = format!("{}0", prefix.trim_end_matches('/'));
+    let metadata = std::fs::symlink_metadata(&root).ok()?;
+    query_recursive_stats_canonical(
+        &root,
+        &metadata,
+        dedupe_hardlinks,
+        require_sizes,
+        top_entries,
+    )
+}
+
+#[cfg(feature = "index")]
+fn query_recursive_stats_canonical(
+    root: &Path,
+    root_metadata: &std::fs::Metadata,
+    dedupe_hardlinks: bool,
+    require_sizes: bool,
+    top_entries: Option<&mut crate::metadata::TopLevelMetadata>,
+) -> Option<RecursiveStatsBatch> {
+    if !root.is_absolute() || !root_metadata.is_dir() {
+        return None;
+    }
     let db_path = database_read_path()?;
-    let conn = rusqlite::Connection::open_with_flags(
+    let mut conn = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )
     .ok()?;
-    if !watcher_covers_root(&conn, &root_key).ok()? {
-        return None;
-    }
-    let stats_ready: bool = conn
+    query_recursive_stats_connection(
+        &mut conn,
+        root,
+        root_metadata,
+        dedupe_hardlinks,
+        require_sizes,
+        top_entries,
+    )
+}
+
+#[cfg(feature = "index")]
+fn query_recursive_stats_connection(
+    conn: &mut rusqlite::Connection,
+    root: &Path,
+    root_metadata: &std::fs::Metadata,
+    dedupe_hardlinks: bool,
+    require_sizes: bool,
+    mut top_entries: Option<&mut crate::metadata::TopLevelMetadata>,
+) -> Option<RecursiveStatsBatch> {
+    let root_key = crate::path::encode_lossless_path(root);
+    let prefix = if root_key == "/" {
+        "/".to_owned()
+    } else {
+        format!("{root_key}/")
+    };
+    let prefix_end = format!("{}0", prefix.trim_end_matches('/'));
+    let tx = conn.transaction().ok()?;
+    let proof = requested::coverage_proof(&tx, &root_key)?;
+    let stats_ready: bool = tx
         .query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dir_stats'
              ) AND EXISTS(
                  SELECT 1 FROM index_meta
-                 WHERE key = 'dir_stats_version' AND value = '1'
+                 WHERE key = 'dir_stats_version' AND value IN ('1', '2')
              )",
             [],
             |row| row.get(0),
@@ -158,68 +226,19 @@ fn query_recursive_stats_batch_with_metrics(
         return None;
     }
 
-    let mut stmt = conn.prepare(CHILD_STATS_QUERY).ok()?;
-    let rows = stmt
-        .query_map(rusqlite::params![&root_key, &prefix, &prefix_end], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })
-        .ok()?;
-    let mut batch = RecursiveStatsBatch::default();
-    let mut missing_hardlink_metadata = 0u64;
-    let mut saw_root = false;
-    for row in rows {
-        let (path, bytes, files, dirs, missing_sizes, missing_hardlinks) = row.ok()?;
-        if bytes < 0
-            || files < 0
-            || dirs < 0
-            || require_sizes && missing_sizes != 0
-            || missing_hardlinks < 0
-        {
-            return None;
-        }
-        let stats = RecursiveStats {
-            allocated_size: bytes as u64,
-            files: files as u64,
-            dirs: dirs as u64,
-        };
-        batch.root.allocated_size = batch
-            .root
-            .allocated_size
-            .saturating_add(stats.allocated_size);
-        batch.root.files = batch.root.files.saturating_add(stats.files);
-        batch.root.dirs = batch.root.dirs.saturating_add(stats.dirs);
-        missing_hardlink_metadata =
-            missing_hardlink_metadata.saturating_add(missing_hardlinks as u64);
-        if path.is_empty() {
-            saw_root = true;
-            continue;
-        }
-        let child_name = crate::path::decode_lossless_path(&path).into_os_string();
-        let child = batch.children.entry(child_name).or_default();
-        child.allocated_size = child.allocated_size.saturating_add(stats.allocated_size);
-        child.files = child.files.saturating_add(stats.files);
-        child.dirs = child.dirs.saturating_add(stats.dirs);
-    }
-    drop(stmt);
-    if !saw_root || require_sizes && dedupe_hardlinks && missing_hardlink_metadata != 0 {
-        return None;
-    }
+    let mut batch = listing::aggregate(
+        &tx,
+        &root_key,
+        &prefix,
+        &prefix_end,
+        require_sizes,
+        dedupe_hardlinks,
+    )?;
+    let root_size = crate::metadata::allocated_size(root_metadata);
+    batch.root.allocated_size = batch.root.allocated_size.checked_add(root_size)?;
+    batch.root.dirs = batch.root.dirs.checked_add(1)?;
 
-    let root_size = std::fs::symlink_metadata(&root)
-        .ok()
-        .map(|metadata| crate::metadata::allocated_size(&metadata))
-        .unwrap_or(0);
-    batch.root.allocated_size = batch.root.allocated_size.saturating_add(root_size);
-    batch.root.dirs = batch.root.dirs.saturating_add(1);
-
-    for entry in std::fs::read_dir(&root).ok()? {
+    for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
         let is_dir = entry.file_type().ok()?.is_dir();
         if !is_dir && top_entries.is_none() {
@@ -230,8 +249,8 @@ fn query_recursive_stats_batch_with_metrics(
             let child = batch.children.entry(entry.file_name()).or_default();
             child.allocated_size = child
                 .allocated_size
-                .saturating_add(crate::metadata::allocated_size(&metadata));
-            child.dirs = child.dirs.saturating_add(1);
+                .checked_add(crate::metadata::allocated_size(&metadata))?;
+            child.dirs = child.dirs.checked_add(1)?;
         }
         if let Some(entries) = top_entries.as_deref_mut() {
             entries.push((entry.file_name(), metadata));
@@ -239,7 +258,11 @@ fn query_recursive_stats_batch_with_metrics(
     }
 
     if require_sizes && dedupe_hardlinks {
-        deduct_duplicate_hardlinks(&conn, &root_key, &prefix, &prefix_end, &mut batch)?;
+        deduct_duplicate_hardlinks(&tx, &root_key, &prefix, &prefix_end, &mut batch)?;
+    }
+    tx.commit().ok()?;
+    if requested::coverage_proof(conn, &root_key)? != proof {
+        return None;
     }
     Some(batch)
 }
@@ -391,38 +414,6 @@ pub fn database_read_path() -> Option<PathBuf> {
     legacy_database_path()
         .filter(|legacy| legacy.is_file())
         .or(Some(canonical))
-}
-
-#[cfg(feature = "index")]
-fn watcher_covers_root(conn: &rusqlite::Connection, root: &str) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(
-        "SELECT root, watcher_pid, owner_boot_id, owner_starttime, heartbeat
-         FROM watch_state
-         WHERE status = 'running' AND dirty = 0 AND online = 1",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<i64>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<i64>>(3)?,
-            row.get::<_, Option<i64>>(4)?,
-        ))
-    })?;
-    for row in rows {
-        let (watched, pid, boot_id, starttime, heartbeat) = row?;
-        let heartbeat_age = heartbeat.map(|value| unix_now().saturating_sub(value));
-        let heartbeat_fresh = heartbeat_age.is_some_and(|age| (0..=30).contains(&age));
-        if heartbeat_fresh
-            && watcher_owner_is_alive(pid, boot_id.as_deref(), starttime)
-            && (watched == "/"
-                || watched == root
-                || root.starts_with(&format!("{}/", watched.trim_end_matches('/'))))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(feature = "index")]

@@ -51,6 +51,9 @@ impl PathRequests {
     pub fn parent(&self, id: usize) -> Option<usize> {
         self.parents[id]
     }
+    pub fn path(&self, id: usize) -> &Path {
+        &self.paths[id]
+    }
     pub fn owner(&self, path: &Path) -> Option<usize> {
         path.ancestors()
             .find_map(|ancestor| self.ids.get(ancestor).copied())
