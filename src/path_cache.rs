@@ -77,8 +77,15 @@ impl RawPathCache {
         self.publish()
     }
 
+    /// Publish the accumulated paths durably, then start a new batch.
+    /// Consumers ending an invocation should use `finish` instead.
     pub fn flush(&mut self) -> io::Result<()> {
-        self.publish()
+        self.publish()?;
+        self.dirs_temp = next_temp_path(&self.dirs_final)?;
+        self.files_temp = next_temp_path(&self.files_final)?;
+        self.dirs = BufWriter::new(open_secure_file(&self.dirs_temp)?);
+        self.files = BufWriter::new(open_secure_file(&self.files_temp)?);
+        Ok(())
     }
 
     fn publish(&mut self) -> io::Result<()> {
@@ -91,10 +98,6 @@ impl RawPathCache {
         if let Some(parent) = self.dirs_final.parent() {
             File::open(parent)?.sync_all()?;
         }
-        self.dirs_temp = next_temp_path(&self.dirs_final)?;
-        self.files_temp = next_temp_path(&self.files_final)?;
-        self.dirs = BufWriter::new(open_secure_file(&self.dirs_temp)?);
-        self.files = BufWriter::new(open_secure_file(&self.files_temp)?);
         Ok(())
     }
 }
@@ -287,4 +290,129 @@ fn fish_pid_suffix() -> u32 {
         }
     }
     std::process::id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn private_cache(directory: &Path) -> RawPathCache {
+        let dirs_temp = directory.join("dirs.tmp");
+        let files_temp = directory.join("files.tmp");
+        let lock_path = directory.join("writer.lock");
+        RawPathCache {
+            dirs: BufWriter::new(open_secure_file(&dirs_temp).unwrap()),
+            files: BufWriter::new(open_secure_file(&files_temp).unwrap()),
+            dirs_temp,
+            files_temp,
+            dirs_final: directory.join("dirs"),
+            files_final: directory.join("files"),
+            _lock: acquire_cache_lock(&lock_path).unwrap(),
+            lock_path,
+        }
+    }
+
+    fn directory_names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn finish_publishes_both_files_and_leaves_no_continuation_files_or_lock() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut cache = private_cache(fixture.path());
+        cache.write_dir(Path::new("/tmp/dir")).unwrap();
+        cache.write_file(Path::new("/tmp/file with space")).unwrap();
+        cache.finish().unwrap();
+        assert_eq!(
+            std::fs::read(fixture.path().join("dirs")).unwrap(),
+            b"/tmp/dir\n"
+        );
+        assert_eq!(
+            std::fs::read(fixture.path().join("files")).unwrap(),
+            b"/tmp/file with space\n"
+        );
+        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in ["dirs", "files"] {
+                assert_eq!(
+                    std::fs::metadata(fixture.path().join(name))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flush_keeps_the_lock_and_can_publish_a_second_batch_with_finish() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut cache = private_cache(fixture.path());
+        cache.write_dir(Path::new("/first/dir")).unwrap();
+        cache.write_file(Path::new("/first/file")).unwrap();
+        cache.flush().unwrap();
+        assert!(cache.lock_path.exists());
+        assert!(cache.dirs_temp.exists());
+        assert!(cache.files_temp.exists());
+        assert_eq!(std::fs::read(&cache.files_final).unwrap(), b"/first/file\n");
+        cache.write_file(Path::new("/second/file")).unwrap();
+        cache.finish().unwrap();
+        assert!(
+            std::fs::read(fixture.path().join("dirs"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read(fixture.path().join("files")).unwrap(),
+            b"/second/file\n"
+        );
+        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+    }
+
+    #[test]
+    fn finish_preserves_errors_and_cleans_unpublished_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut cache = private_cache(fixture.path());
+        cache.write_dir(Path::new("/tmp/dir")).unwrap();
+        cache.write_file(Path::new("/tmp/file")).unwrap();
+        std::fs::create_dir(&cache.files_final).unwrap();
+        assert!(cache.finish().is_err());
+        assert_eq!(
+            std::fs::read(fixture.path().join("dirs")).unwrap(),
+            b"/tmp/dir\n"
+        );
+        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_preserves_raw_unix_bytes_and_rejects_newlines() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let mut cache = private_cache(fixture.path());
+        cache
+            .write_file(Path::new(std::ffi::OsStr::from_bytes(b"/tmp/raw-\xff")))
+            .unwrap();
+        assert_eq!(
+            cache
+                .write_file(Path::new("/tmp/bad\npath"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        cache.finish().unwrap();
+        assert_eq!(
+            std::fs::read(fixture.path().join("files")).unwrap(),
+            b"/tmp/raw-\xff\n"
+        );
+    }
 }

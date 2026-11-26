@@ -47,6 +47,17 @@ pub fn dim_text(text: &str, enabled: bool) -> String {
 }
 
 pub fn encode_file_uri_path(path: &std::path::Path) -> Option<String> {
+    let mut uri = String::new();
+    append_file_uri_path(&mut uri, path);
+    Some(uri)
+}
+
+fn append_file_uri_path(output: &mut String, path: &Path) {
+    output.push_str("file://");
+    append_encoded_uri_path(output, path);
+}
+
+fn append_encoded_uri_path(output: &mut String, path: &Path) {
     let absolute = if path.is_absolute() {
         Cow::Borrowed(path)
     } else {
@@ -60,27 +71,31 @@ pub fn encode_file_uri_path(path: &std::path::Path) -> Option<String> {
     let text = absolute.to_string_lossy();
     #[cfg(not(unix))]
     let bytes = text.as_bytes();
-    let mut uri = String::with_capacity(7 + bytes.len());
-    uri.push_str("file://");
+    output.reserve(bytes.len());
+    append_uri_bytes(output, bytes);
+}
+
+fn append_uri_bytes(output: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                uri.push(byte as char)
+                output.push(byte as char)
             }
             byte => {
-                uri.push('%');
-                uri.push(HEX[(byte >> 4) as usize] as char);
-                uri.push(HEX[(byte & 0x0f) as usize] as char);
+                output.push('%');
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0x0f) as usize] as char);
             }
         }
     }
-    Some(uri)
 }
 
 #[derive(Default)]
 pub struct HyperlinkCache {
     encoded_parent_paths: HashMap<PathBuf, String>,
+    /// Reused for a split link's two targets; never retained per output entry.
+    encoded_leaf_scratch: String,
 }
 
 const MAX_CACHED_PARENTS: usize = 256;
@@ -89,28 +104,51 @@ impl HyperlinkCache {
     /// Link a visible entry directly to itself. Directory links must remain
     /// direct so terminal middle-click handlers receive the directory path.
     pub fn direct_link(&mut self, path: &Path, label: &str) -> String {
+        let mut output = String::new();
+        self.append_direct_link(&mut output, path, label);
+        output
+    }
+
+    pub fn append_direct_link(&mut self, output: &mut String, path: &Path, label: &str) {
         let absolute = absolute_path(path);
-        match self.encoded_path(&absolute) {
-            Some(uri) => osc8_wrap(&uri, label),
-            None => label.to_string(),
-        }
+        output.push_str("\x1b]8;;");
+        append_file_uri_path(output, &absolute);
+        append_link_label(output, label);
     }
 
     /// Explicitly open an entry's parent and select the entry.
     /// Ordinary basename labels should use `direct_link`; selection is reserved
     /// for the dirname portion of a split full path.
     pub fn select_link(&mut self, path: &Path, label: &str) -> String {
+        let mut output = String::new();
+        self.append_select_link(&mut output, path, label);
+        output
+    }
+
+    pub fn append_select_link(&mut self, output: &mut String, path: &Path, label: &str) {
         let absolute = absolute_path(path);
-        match self.selection_uri(&absolute) {
-            Some(uri) => osc8_wrap(&uri, label),
-            None => label.to_string(),
-        }
+        output.push_str("\x1b]8;;");
+        output.push_str(Self::parent_uri(&mut self.encoded_parent_paths, &absolute));
+        output.push_str("?select=");
+        // The selection value is the URI's encoded path without `file://`.
+        append_encoded_uri_path(output, &absolute);
+        append_link_label(output, label);
     }
 
     /// Render a path using Unearth's split-link behavior: the visible prefix
     /// selects the entry in its parent, while the basename opens the entry.
     pub fn split_path_link(&mut self, path: &Path, prefix: &str, leaf: &str) -> String {
         self.split_path_link_with_leaf_selection(path, prefix, leaf, false)
+    }
+
+    pub fn append_split_path_link(
+        &mut self,
+        output: &mut String,
+        path: &Path,
+        prefix: &str,
+        leaf: &str,
+    ) {
+        self.append_split_path_link_with_leaf_selection(output, path, prefix, leaf, false);
     }
 
     /// Render a split path while optionally making the basename select the
@@ -122,65 +160,66 @@ impl HyperlinkCache {
         leaf: &str,
         select_leaf: bool,
     ) -> String {
-        let absolute = absolute_path(path);
-        let Some(leaf_uri) = self.encoded_path(&absolute) else {
-            return format!("{prefix}{leaf}");
-        };
-        if prefix.is_empty() {
-            let uri = if select_leaf {
-                self.selection_uri(&absolute).unwrap_or(leaf_uri)
-            } else {
-                leaf_uri
-            };
-            return osc8_wrap(&uri, leaf);
-        }
-        let Some(parent_uri) = self.parent_uri(&absolute) else {
-            return format!("{prefix}{leaf}");
-        };
-        let select_uri = format!("{parent_uri}?select={}", uri_path(&leaf_uri));
-        let leaf_link = if select_leaf {
-            osc8_wrap(&select_uri, leaf)
-        } else {
-            osc8_wrap(&leaf_uri, leaf)
-        };
-        format!(
-            "{}{}{}{}",
-            osc8_wrap_open(&select_uri),
+        let mut output = String::new();
+        self.append_split_path_link_with_leaf_selection(
+            &mut output,
+            path,
             prefix,
-            osc8_wrap_close(),
-            leaf_link,
-        )
+            leaf,
+            select_leaf,
+        );
+        output
     }
 
-    fn selection_uri(&mut self, absolute: &Path) -> Option<String> {
-        let parent_uri = self.parent_uri(absolute)?;
-        let leaf_uri = self.encoded_path(absolute)?;
-        Some(format!("{parent_uri}?select={}", uri_path(&leaf_uri)))
-    }
-
-    fn parent_uri(&mut self, absolute: &Path) -> Option<String> {
-        let parent = absolute.parent().unwrap_or_else(|| Path::new("/"));
-        let mut uri = if let Some(uri) = self.encoded_parent_paths.get(parent) {
-            uri.clone()
+    pub fn append_split_path_link_with_leaf_selection(
+        &mut self,
+        output: &mut String,
+        path: &Path,
+        prefix: &str,
+        leaf: &str,
+        select_leaf: bool,
+    ) {
+        let absolute = absolute_path(path);
+        if prefix.is_empty() {
+            if select_leaf {
+                self.append_select_link(output, &absolute, leaf);
+            } else {
+                self.append_direct_link(output, &absolute, leaf);
+            }
+            return;
+        }
+        self.encoded_leaf_scratch.clear();
+        append_file_uri_path(&mut self.encoded_leaf_scratch, &absolute);
+        let parent_uri = Self::parent_uri(&mut self.encoded_parent_paths, &absolute);
+        let leaf_uri = &self.encoded_leaf_scratch;
+        output.push_str("\x1b]8;;");
+        append_selection_uri(output, parent_uri, leaf_uri);
+        append_link_label(output, prefix);
+        output.push_str("\x1b]8;;");
+        if select_leaf {
+            append_selection_uri(output, parent_uri, leaf_uri);
         } else {
-            let uri = encode_file_uri_path(parent)?;
+            output.push_str(leaf_uri);
+        }
+        append_link_label(output, leaf);
+    }
+
+    fn parent_uri<'a>(cache: &'a mut HashMap<PathBuf, String>, absolute: &Path) -> &'a str {
+        let parent = absolute.parent().unwrap_or_else(|| Path::new("/"));
+        if !cache.contains_key(parent) {
+            let mut uri = String::new();
+            append_file_uri_path(&mut uri, parent);
+            if !uri.ends_with('/') {
+                uri.push('/');
+            }
             // Leaf paths are generally rendered once. Only retain reusable
             // parents, with a fixed bound even for a streamed whole-disk search.
-            if self.encoded_parent_paths.len() >= MAX_CACHED_PARENTS {
-                self.encoded_parent_paths.clear();
+            if cache.len() >= MAX_CACHED_PARENTS {
+                cache.clear();
             }
-            self.encoded_parent_paths
-                .insert(parent.to_path_buf(), uri.clone());
-            uri
-        };
-        if !uri.ends_with('/') {
-            uri.push('/');
+            cache.insert(parent.to_path_buf(), uri);
         }
-        Some(uri)
-    }
-
-    fn encoded_path(&mut self, path: &Path) -> Option<String> {
-        encode_file_uri_path(path)
+        cache.get(parent).expect("parent URI was cached")
     }
 }
 
@@ -188,20 +227,43 @@ pub fn osc8_link(path: &Path, label: &str) -> String {
     HyperlinkCache::default().direct_link(path, label)
 }
 
-fn absolute_path(path: &Path) -> PathBuf {
-    crate::path::normalize_lexical(&crate::path::full_path(path))
+fn absolute_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if path.is_absolute()
+            && (bytes == b"/"
+                || bytes
+                    .split(|byte| *byte == b'/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != b"." && part != b".."))
+        {
+            return Cow::Borrowed(path);
+        }
+    }
+    let absolute = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(crate::path::full_path(path))
+    };
+    Cow::Owned(crate::path::normalize_lexical(&absolute))
 }
 
 fn uri_path(uri: &str) -> &str {
     uri.strip_prefix("file://").unwrap_or(uri)
 }
 
-fn osc8_wrap(uri: &str, label: &str) -> String {
-    format!("{}{}{}", osc8_wrap_open(uri), label, osc8_wrap_close())
+fn append_selection_uri(output: &mut String, parent_uri: &str, leaf_uri: &str) {
+    output.push_str(parent_uri);
+    output.push_str("?select=");
+    output.push_str(uri_path(leaf_uri));
 }
 
-fn osc8_wrap_open(uri: &str) -> String {
-    format!("\x1b]8;;{uri}\x1b\\")
+fn append_link_label(output: &mut String, label: &str) {
+    output.push_str("\x1b\\");
+    output.push_str(label);
+    output.push_str(osc8_wrap_close());
 }
 
 fn osc8_wrap_close() -> &'static str {
@@ -271,5 +333,134 @@ mod tests {
     fn dim_text_uses_the_shared_terminal_style() {
         assert_eq!(dim_text(" 8 Aug 12:30", true), "\x1b[2m 8 Aug 12:30\x1b[0m");
         assert_eq!(dim_text(" 8 Aug 12:30", false), " 8 Aug 12:30");
+    }
+
+    fn reference_uri(path: &Path) -> String {
+        use std::fmt::Write;
+        let mut uri = String::from("file://");
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+        #[cfg(unix)]
+        let bytes = path.as_os_str().as_bytes();
+        #[cfg(not(unix))]
+        let text = path.to_string_lossy();
+        #[cfg(not(unix))]
+        let bytes = text.as_bytes();
+        for &byte in bytes {
+            if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+                uri.push(byte as char);
+            } else {
+                write!(uri, "%{byte:02X}").unwrap();
+            }
+        }
+        uri
+    }
+
+    fn reference_wrap(uri: &str, label: &str) -> String {
+        format!("\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\")
+    }
+
+    fn assert_appended_link_bytes(path: &Path) {
+        let normalized = crate::path::normalize_lexical(&crate::path::full_path(path));
+        let leaf_uri = reference_uri(&normalized);
+        let mut parent_uri = reference_uri(normalized.parent().unwrap_or_else(|| Path::new("/")));
+        if !parent_uri.ends_with('/') {
+            parent_uri.push('/');
+        }
+        let select_uri = format!(
+            "{parent_uri}?select={}",
+            leaf_uri.strip_prefix("file://").unwrap()
+        );
+        let mut cache = HyperlinkCache::default();
+        let mut output = String::from("existing row prefix:");
+        cache.append_direct_link(&mut output, path, "label*/");
+        assert_eq!(
+            output,
+            format!(
+                "existing row prefix:{}",
+                reference_wrap(&leaf_uri, "label*/")
+            )
+        );
+        assert_eq!(
+            cache.direct_link(path, "label*/"),
+            reference_wrap(&leaf_uri, "label*/")
+        );
+        output.clear();
+        cache.append_select_link(&mut output, path, "label");
+        assert_eq!(output, reference_wrap(&select_uri, "label"));
+        for prefix in ["", "display/parent/"] {
+            for select_leaf in [false, true] {
+                output.clear();
+                cache.append_split_path_link_with_leaf_selection(
+                    &mut output,
+                    path,
+                    prefix,
+                    "leaf",
+                    select_leaf,
+                );
+                let mut expected = String::new();
+                if !prefix.is_empty() {
+                    expected.push_str(&reference_wrap(&select_uri, prefix));
+                }
+                expected.push_str(&reference_wrap(
+                    if select_leaf { &select_uri } else { &leaf_uri },
+                    "leaf",
+                ));
+                assert_eq!(
+                    output, expected,
+                    "path={path:?}, prefix={prefix:?}, select_leaf={select_leaf}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn append_apis_preserve_reference_bytes_and_existing_output() {
+        for path in [
+            "/",
+            "/tmp/file",
+            "/tmp/./dir/../file/",
+            "///tmp//space #/%file",
+            "/tmp/é/汉字😀",
+            "relative/../file with space",
+        ] {
+            assert_appended_link_bytes(Path::new(path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_apis_encode_raw_unix_bytes_and_control_characters_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        assert_appended_link_bytes(Path::new(std::ffi::OsStr::from_bytes(
+            b"/tmp/\xc3\xa9%/raw-\xff\n\x1b",
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn already_normalized_absolute_paths_are_borrowed_and_split_scratch_is_reused() {
+        assert!(matches!(
+            absolute_path(Path::new("/tmp/file")),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(absolute_path(Path::new("/")), Cow::Borrowed(_)));
+        assert_eq!(
+            absolute_path(Path::new("/tmp/./file/")),
+            Path::new("/tmp/file")
+        );
+        let mut cache = HyperlinkCache::default();
+        let mut output = String::new();
+        cache.append_split_path_link(
+            &mut output,
+            Path::new("/tmp/long-name-with-space #"),
+            "/tmp/",
+            "leaf",
+        );
+        let pointer = cache.encoded_leaf_scratch.as_ptr();
+        output.clear();
+        cache.append_split_path_link(&mut output, Path::new("/tmp/x"), "/tmp/", "x");
+        assert_eq!(cache.encoded_leaf_scratch.as_ptr(), pointer);
+        assert_eq!(cache.encoded_parent_paths.len(), 1);
     }
 }

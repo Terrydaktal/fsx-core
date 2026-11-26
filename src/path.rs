@@ -19,33 +19,46 @@ pub fn encode_lossless_path(path: &Path) -> String {
 
 #[cfg(unix)]
 fn encode_lossless_bytes(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte == b'/' {
-            output.push('/');
-            index += 1;
-        } else if byte == b'%' {
-            output.push_str("%25");
-            index += 1;
-        } else if (0x20..0x7F).contains(&byte) {
-            output.push(byte as char);
-            index += 1;
-        } else if byte >= 0x80 {
-            if let Ok(value) = std::str::from_utf8(&bytes[index..]) {
-                let character = value.chars().next().expect("non-empty UTF-8 slice");
-                output.push(character);
-                index += character.len_utf8();
-            } else {
-                use std::fmt::Write;
-                let _ = write!(output, "%{byte:02X}");
-                index += 1;
+    // Historical encoding escapes every non-ASCII byte before the final
+    // invalid UTF-8 sequence, even if those earlier bytes form valid Unicode.
+    // Locate the valid trailing segment once, instead of revalidating the
+    // entire remainder for each Unicode character. Advancing past each error
+    // keeps validation linear and preserves existing database keys.
+    let mut valid_suffix = 0;
+    let suffix = loop {
+        match std::str::from_utf8(&bytes[valid_suffix..]) {
+            Ok(suffix) => break suffix,
+            Err(error) => {
+                valid_suffix += error.valid_up_to()
+                    + error
+                        .error_len()
+                        .unwrap_or(bytes.len() - valid_suffix - error.valid_up_to());
             }
-        } else {
-            use std::fmt::Write;
-            let _ = write!(output, "%{byte:02X}");
-            index += 1;
+        }
+    };
+    let mut output = String::with_capacity(bytes.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &byte in &bytes[..valid_suffix] {
+        match byte {
+            b'%' => output.push_str("%25"),
+            0x20..=0x7e => output.push(byte as char),
+            _ => {
+                output.push('%');
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    for character in suffix.chars() {
+        match character {
+            '%' => output.push_str("%25"),
+            '\u{0}'..='\u{1f}' | '\u{7f}' => {
+                let byte = character as u8;
+                output.push('%');
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+            _ => output.push(character),
         }
     }
     output
@@ -174,5 +187,84 @@ pub fn full_path(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    // The pre-optimization encoder is the compatibility oracle for persisted
+    // SQLite keys, including its unusual Unicode-before-invalid-byte behavior.
+    fn historical_encoding(bytes: &[u8]) -> String {
+        let mut output = String::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'%' {
+                output.push_str("%25");
+            } else if (0x20..0x7f).contains(&byte) {
+                output.push(byte as char);
+            } else if byte >= 0x80
+                && let Ok(suffix) = std::str::from_utf8(&bytes[index..])
+            {
+                let character = suffix.chars().next().unwrap();
+                output.push(character);
+                index += character.len_utf8();
+                continue;
+            } else {
+                use std::fmt::Write;
+                write!(output, "%{byte:02X}").unwrap();
+            }
+            index += 1;
+        }
+        output
+    }
+
+    fn assert_compatible(bytes: &[u8]) {
+        let encoded = encode_lossless_bytes(bytes);
+        assert_eq!(encoded, historical_encoding(bytes), "bytes={bytes:?}");
+        assert_eq!(decode_lossless_path(&encoded).as_os_str().as_bytes(), bytes);
+    }
+
+    #[test]
+    fn lossless_encoding_preserves_unicode_before_and_after_invalid_bytes() {
+        assert_eq!(encode_lossless_bytes("/汉字/%é".as_bytes()), "/汉字/%25é");
+        assert_eq!(encode_lossless_bytes(b"\xc3\xa9\xff\xc3\xa9"), "%C3%A9%FFé");
+        assert_eq!(encode_lossless_bytes(b"\xc3\xa9\xe2\x82"), "%C3%A9%E2%82");
+        assert_eq!(
+            encode_lossless_bytes(b"\xff\xc3\xa9\x00%\x7f"),
+            "%FFé%00%25%7F"
+        );
+        assert_compatible(&["汉字/".as_bytes(), &[0xff], "é/%\n😀".as_bytes()].concat());
+    }
+
+    #[test]
+    fn lossless_encoding_matches_all_two_byte_values() {
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                assert_compatible(&[first, second]);
+            }
+        }
+    }
+
+    #[test]
+    fn lossless_encoding_preserves_generated_unix_names_and_long_unicode_paths() {
+        let mut seed = 0x8c91_45fe_b931_29adu64;
+        for length in 0..=96 {
+            for _ in 0..32 {
+                let mut bytes = "é/".as_bytes().to_vec();
+                for _ in 0..length {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    bytes.push(seed as u8);
+                }
+                bytes.extend_from_slice("/汉字/😀%".as_bytes());
+                assert_compatible(&bytes);
+            }
+        }
+        assert_compatible("汉字é😀/".repeat(512).as_bytes());
     }
 }

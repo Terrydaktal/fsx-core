@@ -28,11 +28,21 @@ fn split_ls_colors_entries(spec: &str) -> Vec<String> {
 pub struct ColorSpec {
     by_key: HashMap<String, String>,
     suffix_globs: HashMap<String, (usize, String)>,
+    suffix_lengths: Vec<usize>,
     globs: Vec<(usize, Regex, String)>,
     pub color_prefix_dir: String,
     pub color_dir: String,
     pub color_link: String,
     pub color_exec: String,
+}
+
+impl ColorSpec {
+    pub fn link_color(&self) -> &str {
+        self.by_key
+            .get("ln")
+            .map(String::as_str)
+            .unwrap_or(self.color_link.as_str())
+    }
 }
 
 pub fn parse_ls_colors_value(spec: &str) -> ColorSpec {
@@ -81,9 +91,13 @@ pub fn parse_ls_colors_value(spec: &str) -> ColorSpec {
             }
         }
     }
+    let mut suffix_lengths: Vec<_> = suffix_globs.keys().map(String::len).collect();
+    suffix_lengths.sort_unstable();
+    suffix_lengths.dedup();
     ColorSpec {
         by_key,
         suffix_globs,
+        suffix_lengths,
         globs,
         color_prefix_dir: "38;2;255;255;255".to_string(),
         color_dir,
@@ -104,11 +118,7 @@ pub fn color_code_for_path<'a>(
     executable: bool,
     colors: &'a ColorSpec,
 ) -> Option<&'a str> {
-    let link_code = colors
-        .by_key
-        .get("ln")
-        .map(String::as_str)
-        .unwrap_or(colors.color_link.as_str());
+    let link_code = colors.link_color();
     let symlink_target_mode = is_symlink && link_code == "target";
     if is_symlink && !symlink_target_mode {
         return Some(link_code);
@@ -123,22 +133,26 @@ pub fn color_code_for_path<'a>(
 
     let base = path.rsplit('/').next().unwrap_or("");
     let mut best: Option<(usize, &str)> = None;
-    let mut consider = |order: usize, code: &'a str| {
-        if best.is_none_or(|(best_order, _)| order < best_order) {
-            best = Some((order, code));
+    for &length in &colors.suffix_lengths {
+        let Some(start) = base.len().checked_sub(length) else {
+            break;
+        };
+        if !base.is_char_boundary(start) {
+            continue;
         }
-    };
-    for (start, _) in base.char_indices() {
-        if let Some((order, code)) = colors.suffix_globs.get(&base[start..]) {
-            consider(*order, code.as_str());
+        if let Some((order, code)) = colors.suffix_globs.get(&base[start..])
+            && best.is_none_or(|(best_order, _)| *order < best_order)
+        {
+            best = Some((*order, code.as_str()));
         }
-    }
-    if let Some((order, code)) = colors.suffix_globs.get("") {
-        consider(*order, code.as_str());
     }
     for (order, regex, value) in &colors.globs {
+        if best.is_some_and(|(best_order, _)| best_order < *order) {
+            break;
+        }
         if regex.is_match(base) {
-            consider(*order, value.as_str());
+            best = Some((*order, value.as_str()));
+            break;
         }
     }
     best.map(|(_, code)| code)
@@ -147,4 +161,76 @@ pub fn color_code_for_path<'a>(
         // use `fi`.
         .or_else(|| executable.then_some(colors.color_exec.as_str()))
         .or_else(|| colors.by_key.get("fi").map(String::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn regular_color<'a>(name: &str, colors: &'a ColorSpec) -> Option<&'a str> {
+        color_code_for_path(name, false, false, false, false, colors)
+    }
+
+    #[test]
+    fn suffix_lookup_preserves_arbitrary_unicode_suffixes_and_first_rule_priority() {
+        let colors =
+            parse_ls_colors_value("*rc=first:*.bashrc=second:*é=unicode:*.rs=rust:*.rs=later");
+        assert_eq!(regular_color("/tmp/.bashrc", &colors), Some("first"));
+        assert_eq!(regular_color("café", &colors), Some("unicode"));
+        assert_eq!(regular_color("main.rs", &colors), Some("rust"));
+        assert_eq!(regular_color("plain", &colors), None);
+        assert_eq!(colors.suffix_lengths, vec![2, 3, 7]);
+    }
+
+    #[test]
+    fn suffix_and_complex_glob_priority_is_preserved_in_both_orders() {
+        let complex_first = parse_ls_colors_value("*a?*.rs=complex:*.rs=suffix");
+        let suffix_first = parse_ls_colors_value("*.rs=suffix:*a?*.rs=complex");
+        assert_eq!(regular_color("main.rs", &complex_first), Some("complex"));
+        assert_eq!(regular_color("main.rs", &suffix_first), Some("suffix"));
+        assert_eq!(regular_color("tool.rs", &complex_first), Some("suffix"));
+        assert_eq!(regular_color("main.py", &complex_first), None);
+    }
+
+    #[test]
+    fn empty_suffix_and_file_type_fallbacks_remain_authoritative() {
+        let colors = parse_ls_colors_value("*=all:*.rs=rust:ex=exec:fi=file:di=dir:ln=link");
+        assert_eq!(regular_color("main.rs", &colors), Some("all"));
+        assert_eq!(regular_color("", &colors), Some("all"));
+        assert_eq!(
+            color_code_for_path("tool", false, false, false, true, &colors),
+            Some("all")
+        );
+        assert_eq!(
+            color_code_for_path("dir", true, false, false, false, &colors),
+            Some("dir")
+        );
+        assert_eq!(
+            color_code_for_path("link.rs", false, true, false, false, &colors),
+            Some("link")
+        );
+    }
+
+    #[test]
+    fn configured_suffix_lengths_match_independent_ends_with_oracle() {
+        let suffixes = [".rs", "rc", "é", "tar.gz", "汉字", ""];
+        let spec = suffixes
+            .iter()
+            .enumerate()
+            .map(|(index, suffix)| format!("*{suffix}={index}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let colors = parse_ls_colors_value(&spec);
+        for length in 0..=128 {
+            for ending in [".rs", "rc", "é", "tar.gz", "汉字", "normal"] {
+                let name = format!("{}{ending}", "😀x".repeat(length));
+                let expected = suffixes
+                    .iter()
+                    .position(|suffix| name.ends_with(suffix))
+                    .unwrap()
+                    .to_string();
+                assert_eq!(regular_color(&name, &colors), Some(expected.as_str()));
+            }
+        }
+    }
 }
