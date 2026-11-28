@@ -1,8 +1,23 @@
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/index");
+    // This crate is a repository root after extraction; do not watch the
+    // former workspace's Git metadata. Resolve worktree-specific paths.
+    for name in ["HEAD", "index", "refs", "packed-refs"] {
+        if let Some(path) = Command::new("git")
+            .args(["rev-parse", "--path-format=absolute", "--git-path", name])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .filter(|path| std::path::Path::new(path.trim_end()).exists())
+        {
+            println!("cargo:rerun-if-changed={}", path.trim_end());
+        }
+    }
+    for path in ["src", "Cargo.toml", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
 
     let git_sha = Command::new("git")
         .args(["rev-parse", "HEAD"])

@@ -1,8 +1,23 @@
-# fsx
+# fsx-core
 
 `fsx` is the shared filesystem fact layer for the Tree, Twig, Unearth, and Copy
 tools. It deliberately does not own command-line flags, sorting policy, search
 semantics, transfer decisions, or terminal layout.
+
+The repository publishes the library crate `fsx`, not an executable. Consumers
+pin its Git revision and select only the required features. For example,
+Tree and Copy do not enable `index`, and Twig and Unearth can omit it for
+SQLite-free builds. The library never requires a sibling Cargo workspace.
+
+Run `cargo test --all-features` and `cargo test --no-default-features` here.
+The sibling `fsx-integration` repo runs cross-tool output and index compatibility
+tests. Unearth owns schema migrations, and Twig must fall back to a live read
+when the indexed data cannot be proven compatible and fresh.
+
+The repository's source history was extracted from `crates/fsx` in the fsx
+workspace. Keep Git pins immutable; publish the core revision before switching
+tool manifests to a new revision. Application build identities come from each
+consuming tool's Git checkout, not this library.
 
 The crate provides:
 
