@@ -23,6 +23,7 @@ The crate provides:
 
 - stable metadata snapshots with explicit logical and allocated-size semantics;
 - lexical path normalization and missing-leaf path resolution;
+- storage detection and automatic worker limits for recursive scans;
 - bounded top-level or fully retained recursive filesystem scanning with optional aggregation;
 - candidate-only hard-link accounting and symlink-cycle protection;
 - batched clean-index recursive statistics for a root and its visible children;
@@ -36,6 +37,18 @@ The first release is Linux-oriented because the consumers use Unix inode,
 allocation-block, and mode information. APIs expose optional fields where the
 underlying platform cannot provide those values.
 
+### Storage-aware scans
+
+Run `cargo run --example storage -- . /mnt/data` to inspect scheduling hints
+without traversing either tree. Call `storage::for_path` once per scan root or
+`for_device_at` with known metadata. For new transfer targets, use
+`endpoint_device` first to find the nearest existing parent. On Linux the
+probe uses mount information and sysfs, including Btrfs members, partitions
+and stacked devices such as LUKS. Rotational media use a single scan worker.
+SSD and NVMe scans are capped at 8 and 16 respectively, subject to each
+caller's lower limit. Unknown devices keep the caller's fallback. These
+hints do not exclude paths or change index freshness checks.
+
 ## Project Structure
 
 ```text
@@ -48,6 +61,7 @@ fsx/
     ├── metadata.rs     logical/allocated metadata snapshots and inode keys
     ├── index.rs        freshness and batched exact recursive index aggregates
     ├── mount.rs        Linux mount topology lookup
+    ├── storage.rs      storage classification and scan worker limits
     ├── path.rs         lexical and missing-leaf path operations
     ├── scan.rs         bounded traversal and recursive aggregation
     ├── ignore.rs       Git-ignore matching
