@@ -10,9 +10,11 @@ use std::time::Duration;
 
 type ScanPoolCache = Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>;
 
+pub mod discovery;
 mod hardlinks;
 use hardlinks::HardlinkSet;
 mod top_level;
+pub mod walk;
 
 pub use crate::metadata::TopLevelMetadata;
 
