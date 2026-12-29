@@ -4,6 +4,33 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
+// Ignore-aware tools need nested per-directory rules, parent and global
+// excludes, and visitor cancellation. Keep the underlying ignore iterator
+// for those searches so callers can stream results without collecting paths.
+pub use ignore::{DirEntry, Error, ParallelVisitor, ParallelVisitorBuilder, WalkState};
+
+pub fn parallel_search(
+    first: impl AsRef<Path>,
+    additional: impl IntoIterator<Item = impl AsRef<Path>>,
+    threads: usize,
+    show_hidden: bool,
+    respect_ignores: bool,
+) -> ignore::WalkParallel {
+    let mut builder = ignore::WalkBuilder::new(first);
+    for root in additional {
+        builder.add(root);
+    }
+    builder
+        .threads(threads)
+        .hidden(!show_hidden)
+        .ignore(respect_ignores)
+        .git_ignore(respect_ignores)
+        .git_global(respect_ignores)
+        .git_exclude(respect_ignores)
+        .parents(respect_ignores)
+        .build_parallel()
+}
+
 struct MatcherChain {
     directory: PathBuf,
     matcher: Gitignore,
