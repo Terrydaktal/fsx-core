@@ -176,6 +176,91 @@ fn generic_and_listing_scopes_match_independent_deep_hardlink_oracle() {
 }
 
 #[test]
+fn parallel_allocated_listing_deduplicates_across_and_within_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let shared = root.join("shared");
+    fs::write(&shared, [9; 8192]).unwrap();
+    for index in 0..32 {
+        let dir = root.join(index.to_string());
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::hard_link(&shared, dir.join("link")).unwrap();
+        fs::hard_link(&shared, dir.join("nested/.second")).unwrap();
+        fs::File::create(dir.join("sparse"))
+            .unwrap()
+            .set_len(1 << 24)
+            .unwrap();
+    }
+    for hardlinks in [
+        HardlinkMode::DeduplicateCandidates,
+        HardlinkMode::CountEveryEntry,
+    ] {
+        let request = ScanRequest {
+            root: root.to_owned(),
+            size_mode: SizeMode::Allocated,
+            count_files: true,
+            count_dirs: true,
+            hardlinks,
+            threads: 4,
+            ..ScanRequest::default()
+        };
+        let listing = scan_top_level_directory_listing(&request, &fs::metadata(root).unwrap());
+        assert!(listing.complete);
+        assert_eq!(listing.children.len(), 32);
+        assert_aggregate(&listing.root, &oracle(root, &request, usize::MAX));
+        for (name, total) in listing.children {
+            assert_aggregate(&total, &oracle(&root.join(name), &request, usize::MAX));
+        }
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn wide_subdirectory_preserves_links_and_partial_batches() {
+    use std::os::unix::ffi::OsStrExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let wide = root.join("wide");
+    fs::create_dir(&wide).unwrap();
+    for i in 0..8 {
+        fs::create_dir(root.join(i.to_string())).unwrap();
+    }
+    let source = root.join("source");
+    fs::write(&source, [7; 4096]).unwrap();
+    for i in 0..9500 {
+        fs::hard_link(&source, wide.join(format!("link-{i}"))).unwrap();
+    }
+    fs::create_dir(wide.join("sub")).unwrap();
+    fs::write(wide.join("sub/.hidden"), [0; 8193]).unwrap();
+    fs::write(wide.join(OsStr::from_bytes(b"invalid-\xff")), [1; 512]).unwrap();
+    symlink(root, wide.join("loop")).unwrap();
+    for hardlinks in [
+        HardlinkMode::DeduplicateCandidates,
+        HardlinkMode::CountEveryEntry,
+    ] {
+        for show_hidden in [true, false] {
+            let request = ScanRequest {
+                root: root.to_owned(),
+                size_mode: SizeMode::Allocated,
+                count_files: true,
+                count_dirs: true,
+                threads: 4,
+                hardlinks,
+                show_hidden,
+                ..ScanRequest::default()
+            };
+            let listing = scan_top_level_directory_listing(&request, &fs::metadata(root).unwrap());
+            assert!(listing.complete);
+            assert_aggregate(&listing.root, &oracle(root, &request, usize::MAX));
+            assert_aggregate(
+                &listing.children[OsStr::new("wide")],
+                &oracle(&wide, &request, usize::MAX),
+            );
+        }
+    }
+}
+
+#[test]
 fn wide_file_listing_retains_metadata_without_file_aggregate_buckets() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("directory")).unwrap();

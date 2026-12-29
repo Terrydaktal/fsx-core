@@ -11,6 +11,9 @@ use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod allocated;
+
 #[cfg(test)]
 mod tests;
 
@@ -110,6 +113,14 @@ pub(super) fn scan(
                 root: root_total,
                 ..TopLevelScanSnapshot::default()
             };
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if matches!(child_scope, ChildScope::Directories)
+            && request.size_mode == SizeMode::Allocated
+            && request.symlinks == SymlinkMode::DoNotFollow
+            && metadata.is_dir()
+        {
+            return allocated::listing(request, &root, root_total);
         }
     }
 
