@@ -10,8 +10,8 @@ Tree and Copy do not enable `index`, and Twig and Unearth can omit it for
 SQLite-free builds. The library never requires a sibling Cargo workspace.
 
 Run `cargo test --all-features` and `cargo test --no-default-features` here.
-The sibling `fsx-integration` repo runs cross-tool output and index compatibility
-tests. Unearth owns schema migrations, and Twig must fall back to a live read
+The [integration suite](integration/README.md) runs cross-tool output and index
+compatibility tests. Unearth owns schema migrations, and Twig must fall back to a live read
 when the indexed data cannot be proven compatible and fresh.
 
 The repository's source history was extracted from `crates/fsx` in the fsx

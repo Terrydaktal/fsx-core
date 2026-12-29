@@ -1,0 +1,57 @@
+{
+  "scope": "Follow-up speed audit: preserve file selection, output, index freshness and transfer safety.",
+  "matrix": {
+    "linux": ["independent release", "per-package all features", "SQLite-free Twig and Unearth", "prior/current index compatibility"],
+    "android": ["standalone cross-build", "device smoke for Copy publication and buffered fallback"]
+  },
+  "contracts": [
+    {
+      "id": "PERF-TREE-SELECTION",
+      "owner": "tree",
+      "contract": "Metadata needed only for display is fetched after selection. Sort keys, classifiers, colours, summaries, error handling and ordering remain correct.",
+      "checks": ["../../tree/tests/output_contract/test_tree_output.py", "../../tree/src/main.rs"]
+    },
+    {
+      "id": "PERF-LIVE-SIZES",
+      "owner": "fsx-core/tree/twig",
+      "contract": "Worker selection, local reductions and lazy hardlink buckets do not change allocated sizes, per-subtree identity accounting, explicit thread overrides or scan coverage.",
+      "checks": ["../../twig/tests/output_contract/test_twig_output.py", "../../tree/tests/output_contract/test_tree_output.py", "../src/scan/top_level/tests.rs"]
+    },
+    {
+      "id": "PERF-INDEX-COVERAGE",
+      "owner": "fsx-core/unearth",
+      "contract": "Each index result uses a currently covered root; disjoint roots may share an owner check within a phase, but clean generations are checked again outside the aggregate transaction. Uncovered or invalid facts fall back according to existing routing.",
+      "checks": ["../src/index/requested.rs", "tests/output_contract/test_indexed_stats.py", "../../unearth/tests/output_contract/test_unearth_output.py"]
+    },
+    {
+      "id": "PERF-INDEX-WATCH",
+      "owner": "fsxd",
+      "contract": "Reconciliation and watch removal are scoped to the requested component subtree, including lossless names, case-distinct siblings and the root special case. Metadata is still validated at publication and build output remains searchable.",
+      "checks": ["../../unearth/src/app/watcher.rs", "tests/output_contract/test_indexed_stats.py"]
+    },
+    {
+      "id": "PERF-INDEX-ROWS",
+      "owner": "unearth/fsxd",
+      "contract": "Selective and broad recent queries return the same filtered and ordered rows and limits. Classification and colour share a live mode lookup without changing output, link handling or first-row streaming.",
+      "checks": ["../../unearth/src/app/index/query.rs", "../../unearth/src/app/presentation.rs", "../../unearth/tests/output_contract/test_unearth_output.py", "../../unearth/tests/output_contract/test_unearth_streaming.py"]
+    },
+    {
+      "id": "PERF-COPY-COUNTS",
+      "owner": "copy",
+      "contract": "Single- and multi-source previews preserve exact collision and uncollided counts, including unrelated nested entries and names that need lossless encoding. A preview does not publish a destination.",
+      "checks": ["../../copy/tests/output_contract/test_copy_preview.py", "../../copy/tests/test_copy_cli.py"]
+    },
+    {
+      "id": "PERF-COPY-PUBLICATION",
+      "owner": "copy",
+      "contract": "Reuse only invocation-local device facts and an owned staging descriptor. Buffered fallback writes the correct EOF; cancellation, errors, symlink substitutions and failed publication never weaken rollback or durability.",
+      "checks": ["../../copy/src/transfer/copy_engine.rs", "../../copy/tests/test_copy_cli.py", "../../copy/tests/test_copy_faults.py", "../../copy/tests/test_copy_journal.py"]
+    },
+    {
+      "id": "MIGRATION-RELEASE-SET",
+      "owner": "fsx-core/integration",
+      "contract": "Each binary is built by its owning checkout, reports the application's source revision rather than the dependency revision, and passes the cross-tool contracts. SQLite-free builds do not create an index. Prior Twig and fsxd binaries can be checked against an explicitly selected set.",
+      "checks": ["verify.py", "release-set.json", "tests/output_contract/test_indexed_stats.py"]
+    }
+  ]
+}
