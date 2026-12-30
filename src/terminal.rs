@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +44,93 @@ pub fn dim_text(text: &str, enabled: bool) -> String {
         format!("\x1b[2m{text}\x1b[0m")
     } else {
         text.to_string()
+    }
+}
+
+/// Check once when resolving automatic colour, independently of hyperlinks.
+/// Explicit --color=always and --color=never remain authoritative.
+pub fn auto_color(is_tty: bool) -> bool {
+    is_tty && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+}
+
+const DARK_RED: [u8; 3] = [247, 51, 51];
+const BOLD_RED_MIN_BYTES: u64 = 500 << 30;
+
+/// Absolute byte anchors; blend in log space so each doubling has equal weight.
+fn size_rgb(bytes: u64) -> [u8; 3] {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    const STOPS: [(u64, [u8; 3]); 7] = [
+        (4 << 10, [84, 205, 106]),
+        (MIB, [132, 229, 80]),
+        (100 * MIB, [190, 232, 74]),
+        (GIB, [255, 225, 72]),
+        (10 * GIB, [255, 160, 56]),
+        (100 * GIB, [255, 93, 54]),
+        (BOLD_RED_MIN_BYTES, DARK_RED),
+    ];
+    if bytes == 0 {
+        return [74, 154, 84];
+    }
+    if bytes <= STOPS[0].0 {
+        return STOPS[0].1;
+    }
+    for (&(low, from), &(high, to)) in STOPS.iter().zip(&STOPS[1..]) {
+        if bytes <= high {
+            let t = (bytes as f64 / low as f64).log2() / (high as f64 / low as f64).log2();
+            let mut rgb = std::array::from_fn(|i| {
+                let start = f64::from(from[i]);
+                (start + t * (f64::from(to[i]) - start)).round() as u8
+            });
+            // Green is the last channel to round to its endpoint. Reserve that
+            // final step for the exact dark-red threshold.
+            if rgb == DARK_RED && bytes < high {
+                rgb[1] += 1;
+            }
+            return rgb;
+        }
+    }
+    STOPS[STOPS.len() - 1].1
+}
+
+/// Pad the caller's existing size label before counting any ANSI sequences.
+/// Plain output performs no colour calculations or extra allocations.
+pub fn size_field(label: &str, bytes: u64, enabled: bool) -> SizeField<'_> {
+    SizeField {
+        label,
+        rgb: enabled.then(|| size_rgb(bytes)),
+        bold: bytes >= BOLD_RED_MIN_BYTES,
+        dimmed: false,
+    }
+}
+
+pub struct SizeField<'a> {
+    label: &'a str,
+    rgb: Option<[u8; 3]>,
+    bold: bool,
+    dimmed: bool,
+}
+
+impl SizeField<'_> {
+    pub fn dimmed(mut self) -> Self {
+        self.dimmed = true;
+        self
+    }
+}
+
+impl fmt::Display for SizeField<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some([r, g, b]) = self.rgb else {
+            return f.pad(self.label);
+        };
+        if self.dimmed {
+            f.write_str("\x1b[2m")?;
+        } else if self.bold {
+            f.write_str("\x1b[1m")?;
+        }
+        write!(f, "\x1b[38;2;{r};{g};{b}m")?;
+        f.pad(self.label)?;
+        f.write_str("\x1b[0m")
     }
 }
 
@@ -326,6 +414,64 @@ mod tests {
                 true,
             ),
             "\x1b]8;;file:///tmp/fsx/?select=/tmp/fsx/space%20name\x1b\\/tmp/fsx/\x1b]8;;\x1b\\\x1b]8;;file:///tmp/fsx/?select=/tmp/fsx/space%20name\x1b\\space name\x1b]8;;\x1b\\"
+        );
+    }
+
+    #[test]
+    fn size_gradient_uses_fixed_byte_anchors_and_logarithmic_midpoints() {
+        assert_eq!(size_rgb(0), [74, 154, 84]);
+        assert_eq!(size_rgb(4096), [84, 205, 106]);
+        assert_eq!(size_rgb(64 << 10), [108, 217, 93]);
+        assert_eq!(size_rgb(1 << 20), [132, 229, 80]);
+        assert_eq!(size_rgb(100 << 20), [190, 232, 74]);
+        assert_eq!(size_rgb(1 << 30), [255, 225, 72]);
+        assert_eq!(size_rgb(10 << 30), [255, 160, 56]);
+        assert_eq!(size_rgb(100 << 30), [255, 93, 54]);
+        assert_eq!(size_rgb((500 << 30) - 1), [247, 52, 51]);
+        assert_eq!(size_rgb(500 << 30), [247, 51, 51]);
+        assert_eq!(size_rgb(1 << 40), [247, 51, 51]);
+        assert_eq!(size_rgb(u64::MAX), [247, 51, 51]);
+    }
+
+    #[test]
+    fn bold_starts_at_500_gib_even_when_labels_round_identically() {
+        let limit = 500_u64 << 30;
+        assert_eq!(
+            size_field("500.0G", limit - 1, true).to_string(),
+            "\x1b[38;2;247;52;51m500.0G\x1b[0m"
+        );
+        assert_eq!(
+            size_field("500.0G", limit, true).to_string(),
+            "\x1b[1m\x1b[38;2;247;51;51m500.0G\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn summary_dimming_overrides_bold_sizes() {
+        assert_eq!(
+            format!("{:>6} name", size_field("1.0T", 1 << 40, true)),
+            "\x1b[1m\x1b[38;2;247;51;51m  1.0T\x1b[0m name"
+        );
+        assert_eq!(
+            size_field("2.0T", 2 << 40, true).dimmed().to_string(),
+            "\x1b[2m\x1b[38;2;247;51;51m2.0T\x1b[0m"
+        );
+        assert_eq!(
+            size_field("100G", 100 << 30, true).to_string(),
+            "\x1b[38;2;255;93;54m100G\x1b[0m"
+        );
+        assert_eq!(size_field("1.0T", 1 << 40, false).to_string(), "1.0T");
+    }
+
+    #[test]
+    fn size_field_keeps_padding_inside_the_style_and_resets_before_the_name() {
+        assert_eq!(
+            format!("{:>6} name", size_field("4.0K", 4096, true)),
+            "\x1b[38;2;84;205;106m  4.0K\x1b[0m name"
+        );
+        assert_eq!(
+            format!("{:>6} name", size_field("4.0K", 4096, false)),
+            "  4.0K name"
         );
     }
 

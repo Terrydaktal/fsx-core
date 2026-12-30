@@ -50,6 +50,16 @@ The first release is Linux-oriented because the consumers use Unix inode,
 allocation-block, and mode information. APIs expose optional fields where the
 underlying platform cannot provide those values.
 
+### Size colours
+
+Tree, Twig and Unearth pass the displayed byte count to `terminal::size_field`.
+The scale is fixed across listings and interpolates logarithmically from green
+through yellow (1 GiB) to dark red (500 GiB). Sizes of 500 GiB or more are bold.
+Zero uses a muted green.
+Tree's omitted sizes stay dim even at the darkest red.
+Padding is applied to the plain label; ANSI codes do not affect alignment.
+A nonempty `NO_COLOR` disables automatic colour, not explicit `--color=always`.
+
 ### Storage-aware scans
 
 Run `cargo run --example storage -- . /mnt/data` to inspect scheduling hints
