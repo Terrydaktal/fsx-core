@@ -8,7 +8,9 @@ pub mod build_info;
 #[cfg(feature = "colors")]
 pub mod colors;
 pub mod content;
-#[cfg(feature = "scan")]
+#[cfg(all(feature = "delete", any(target_os = "linux", target_os = "android")))]
+pub mod delete;
+#[cfg(any(feature = "scan", feature = "delete"))]
 #[path = "scan/discovery.rs"]
 pub mod discovery;
 #[cfg(feature = "scan")]

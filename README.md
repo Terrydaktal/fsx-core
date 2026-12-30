@@ -1,13 +1,26 @@
 # fsx-core
 
-`fsx` is the shared filesystem fact layer for the Tree, Twig, Unearth, and Copy
-tools. It deliberately does not own command-line flags, sorting policy, search
+`fsx` supplies shared filesystem facts for Tree, Twig, Unearth, Trash, Copy,
+Dirsize, Inspect, Friz and uvcache. It deliberately does not own command-line flags, sorting policy, search
 semantics, transfer decisions, or terminal layout.
 
 The repository publishes the library crate `fsx`, not an executable. Consumers
 pin its Git revision and select only the required features. For example,
-Tree and Copy do not enable `index`, and Twig and Unearth can omit it for
-SQLite-free builds. The library never requires a sibling Cargo workspace.
+Copy and Friz do not enable `index`. Tree, Twig and Unearth can omit it
+for SQLite-free builds. The library never requires a sibling Cargo workspace.
+
+The optional `delete` feature exposes Linux descriptor-relative cleanup.
+Callers authorize the targets: use `Directory::remove_tree` for a whole tree,
+`remove_disjoint` only for non-overlapping trees, and `for_each_entry` for
+independent manifest leaves that need verification. Use `Entry::remove_empty`
+for ordered directory cleanup. The engine does not prompt, change permissions
+or request elevated privileges. It shares the adaptive traversal scheduler
+with scans, but enumerates pinned directories directly with `getdents64`.
+Reuse a `Directory` across batches to reuse its lazily created worker pool.
+Within a single large directory the engine splits file names between at most
+two workers, and never does so inside an existing pool. For manifest checks
+`Entry::stat` returns non-following identity, size, kind and modification time
+without opening a descriptor for each file.
 
 Run `cargo test --all-features` and `cargo test --no-default-features` here.
 The [integration suite](integration/README.md) runs cross-tool output and index
@@ -45,9 +58,20 @@ without traversing either tree. Call `storage::for_path` once per scan root or
 `endpoint_device` first to find the nearest existing parent. On Linux the
 probe uses mount information and sysfs, including Btrfs members, partitions
 and stacked devices such as LUKS. Rotational media use a single scan worker.
-SSD and NVMe scans are capped at 8 and 16 respectively, subject to each
-caller's lower limit. Unknown devices keep the caller's fallback. These
-hints do not exclude paths or change index freshness checks.
+Use `storage::Workload` for automatic settings, never to override a user limit.
+Metadata scans cap SSD and NVMe at 8 and 16 workers. Linux/Android NVMe
+listings can use 32. NTFS record traversal uses at most 4 and deletion at
+most 8. These hints never change index freshness checks or exclude paths.
+
+`scan::walk::fold_files` reduces regular files without building a path for
+each one. It skips unreadable entries; use `read_for_metadata` or
+`walk_scoped` for callers that must report or reject incomplete scans.
+`scan::physical_listing` retains visible levels only. Tree uses the clean
+index for unfiltered listings up to depth four and otherwise reads live metadata.
+Indexed directory counts include the root; physical listing counts do not.
+`snapshot` provides SQLite-free path discovery and validated streaming for
+Friz. Snapshot and listing results do not authorize deletion.
+`content` compares byte streams; the caller owns opening files and cancellation.
 
 ## Project Structure
 
@@ -72,7 +96,7 @@ fsx/
     └── error.rs        shared error types
 ```
 
-The four consumers provide the input flags and choose policies, call the fsx
+The consumers provide the input flags and choose policies, call the fsx
 fact APIs, then render or act on the returned data. `fsx` has no executable or
 background pipeline of its own and creates cache files only when a consumer
 explicitly calls `path_cache::write_raw_paths`.

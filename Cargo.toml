@@ -8,6 +8,7 @@ build = "build.rs"
 
 [features]
 default = []
+delete = ["dep:rayon", "dep:rustix"]
 scan = ["dep:jwalk", "dep:rayon", "dep:rustix"]
 ignore = ["dep:ignore"]
 git = []
