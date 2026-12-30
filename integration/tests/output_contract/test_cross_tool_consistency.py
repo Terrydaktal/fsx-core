@@ -16,6 +16,31 @@ class CrossToolOutputContractTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.fixture.close()
 
+    def test_size_colours_use_raw_bytes_and_preserve_column_layout(self) -> None:
+        root = self.fixture.mkdir("sizes")
+        self.fixture.write("sizes/empty", "")
+        # Sparse: the logical size is 1 GiB, but no data blocks are allocated.
+        with (root / "sparse").open("wb") as stream:
+            stream.truncate(1 << 30)
+        green = "\x1b[38;2;74;154;84m"
+        yellow = "\x1b[38;2;255;225;72m"
+        for name, args, expected in [
+            ("tree", ["-S", root], [green]),
+            ("twig", ["-s", "-S", root], [yellow, green]),
+            ("unearth", ["--live", "--sizes", "sparse", root], [yellow]),
+            ("unearth", ["--live", "-l", "sparse", root], [yellow]),
+        ]:
+            with self.subTest(name=name, args=args):
+                styled = run_tool(name, ["--color=always", *args])
+                plain = run_tool(name, ["--color=never", *args])
+                self.assertEqual(styled.returncode, 0, styled.plain)
+                self.assertEqual(plain.returncode, 0, plain.plain)
+                self.assertEqual(strip_terminal_controls(styled.stdout), plain.stdout)
+                row = next(line for line in styled.stdout.splitlines() if "sparse" in line)
+                for colour in expected:
+                    self.assertIn(colour, row)
+                self.assertIn("\x1b[0m", row.split("sparse")[0])
+
     def test_tree_and_twig_agree_on_file_type_classifiers(self) -> None:
         tree = run_tool(
             "tree",

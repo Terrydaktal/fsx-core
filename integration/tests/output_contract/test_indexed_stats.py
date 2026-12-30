@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 try:
@@ -48,7 +49,7 @@ class IndexedStatsContractTests(unittest.TestCase):
                                     self.fail(log.read())
                                 if database.exists():
                                     try:
-                                        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+                                        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
                                             ready = db.execute("SELECT COUNT(*) FROM watch_state WHERE status='running' AND dirty=0 AND online=1").fetchone()[0]
                                             updated = expected_size is None or db.execute(
                                                 "SELECT COUNT(*) FROM entries e JOIN strings s ON s.id=e.name_id WHERE s.value='perf-fresh' AND e.size=?",
@@ -67,6 +68,16 @@ class IndexedStatsContractTests(unittest.TestCase):
                                 nested.mkdir(parents=True)
                                 (nested / "perf-fresh").write_bytes(b"fresh" * 100_000)
                             wait_clean(500_000 if update else None)
+                            live_env = {**env, "FSX_INDEX_DB": str(cache / "absent.sqlite")}
+                            for depth in (1, 2, 3):
+                                for extra in ([], ["--no-dedupe-hardlinks"]):
+                                    tree_args = ["-aSc", "-L", str(depth), "--color=never",
+                                                 "--hyperlink=never", *extra, fixture.src]
+                                    tree_index = run_tool("tree", tree_args, env=env)
+                                    tree_live = run_tool("tree", tree_args, env=live_env)
+                                    self.assertEqual(tree_index.returncode, 0, tree_index.plain)
+                                    self.assertEqual(tree_live.returncode, 0, tree_live.plain)
+                                    self.assertEqual(tree_index.stdout, tree_live.stdout)
                             args = ["-aS", "-c", "-L", "--sort", "name", "--color=never", "--hyperlink=never", fixture.src]
                             indexed = run_tool("twig", args, env=env)
                             live = run_tool("twig", args, env={**env, "FSX_INDEX_DB": str(cache / "absent.sqlite")})
