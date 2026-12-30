@@ -13,7 +13,9 @@ type ScanPoolCache = Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>;
 pub use crate::discovery;
 mod hardlinks;
 use hardlinks::HardlinkSet;
+mod levels;
 mod top_level;
+pub use levels::{DirectoryListing, physical_listing};
 pub mod walk;
 
 pub use crate::metadata::TopLevelMetadata;
