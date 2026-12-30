@@ -64,27 +64,24 @@ fn cached_mounts() -> Option<Arc<Vec<MountInfo>>> {
         return Some(Arc::clone(mounts));
     }
 
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let data = std::fs::read("/proc/self/mountinfo").ok()?;
     let mut mounts = Vec::new();
-    for line in text.lines() {
-        let Some((left, right)) = line.split_once(" - ") else {
+    for line in data.split(|b| *b == b'\n') {
+        let Some(mount_point) = parse_mountpoint(line) else {
             continue;
         };
-        let mut left_fields = left.split_whitespace();
-        let Some(mount_point) = left_fields.nth(4) else {
-            continue;
-        };
-        let mut right_fields = right.split_whitespace();
-        let Some(filesystem) = right_fields.next() else {
-            continue;
-        };
-        let Some(source) = right_fields.next() else {
+        let mut fields = line
+            .split(|b| *b == b' ')
+            .skip(6)
+            .skip_while(|f| *f != b"-")
+            .skip(1);
+        let (Some(filesystem), Some(source)) = (fields.next(), fields.next()) else {
             continue;
         };
         mounts.push(MountInfo {
-            source: PathBuf::from(unescape_mount_field(source)),
-            mount_point: PathBuf::from(unescape_mount_field(mount_point)),
-            filesystem: filesystem.to_string(),
+            source: mount_path(source),
+            mount_point,
+            filesystem: String::from_utf8_lossy(filesystem).into_owned(),
         });
     }
     let mounts = Arc::new(mounts);
@@ -109,14 +106,32 @@ fn existing_probe_path(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn unescape_mount_field(field: &str) -> String {
-    let bytes = field.as_bytes();
+    String::from_utf8_lossy(&decode_mount_field(field.as_bytes())).into_owned()
+}
+
+/// Parse a single mountinfo row without caching the caller's live mount table.
+pub fn parse_mountpoint(line: &[u8]) -> Option<PathBuf> {
+    Some(mount_path(line.split(|b| *b == b' ').nth(4)?))
+}
+
+fn mount_path(field: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(decode_mount_field(field)))
+    }
+    #[cfg(not(unix))]
+    PathBuf::from(String::from_utf8_lossy(&decode_mount_field(field)).as_ref())
+}
+
+pub fn decode_mount_field(bytes: &[u8]) -> Vec<u8> {
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'\\' && index + 3 < bytes.len() {
             let octal = [bytes[index + 1], bytes[index + 2], bytes[index + 3]];
-            if octal.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
-                output.push((octal[0] - b'0') * 64 + (octal[1] - b'0') * 8 + octal[2] - b'0');
+            if octal[0] <= b'3' && octal.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
+                output.push((octal[0] - b'0') * 64 + (octal[1] - b'0') * 8 + (octal[2] - b'0'));
                 index += 4;
                 continue;
             }
@@ -124,5 +139,5 @@ pub fn unescape_mount_field(field: &str) -> String {
         output.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&output).into_owned()
+    output
 }

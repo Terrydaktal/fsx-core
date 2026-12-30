@@ -60,6 +60,15 @@ impl MetadataSnapshot {
         })
     }
 
+    /// Count every entry but charge disk space once within the caller's scope.
+    pub fn charge_once(&self, seen: &mut std::collections::HashSet<(u64, u64)>) -> bool {
+        self.kind.is_dir()
+            || self.links.is_none_or(|n| n <= 1)
+            || self
+                .hardlink_key()
+                .is_none_or(|key| seen.insert((key.device, key.inode)))
+    }
+
     pub fn is_hardlink_candidate(&self) -> bool {
         self.links.is_some_and(|links| links > 1) && self.hardlink_key().is_some()
     }
