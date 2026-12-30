@@ -1,4 +1,130 @@
+use std::collections::HashSet;
 use std::fs::File;
+use std::path::{Component, Path};
+
+pub fn find_subdir_record(
+    ntfs: &ntfs::Ntfs,
+    device: &mut File,
+    start: u64,
+    rel: &Path,
+) -> Option<u64> {
+    let mut record = start;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let dir = ntfs.file(device, record).ok()?;
+        let index = dir.directory_index(device).ok()?;
+        let mut entries = index.entries();
+        record = loop {
+            let Ok(entry) = entries.next(device)? else {
+                continue;
+            };
+            if best_filename(&entry).as_deref() == Some(name.as_ref()) {
+                break entry.file_reference().file_record_number();
+            }
+        };
+    }
+    Some(record)
+}
+
+pub enum Accounting<'a> {
+    /// One logical data stream per record in a directory; omit reparse points.
+    Logical,
+    /// Count names; optionally deduplicate bytes per subtree and across roots.
+    Allocated {
+        block_size: u64,
+        shared: Option<&'a std::sync::Mutex<HashSet<u64>>>,
+    },
+    CountsOnly,
+}
+
+#[derive(Default)]
+pub struct Totals {
+    pub bytes: u64,
+    pub unique_bytes: u64,
+    pub dirs: u64,
+    pub files: u64,
+}
+
+pub fn scan_subtree(
+    ntfs: &ntfs::Ntfs,
+    device: &mut File,
+    root: u64,
+    hidden: bool,
+    accounting: Accounting<'_>,
+) -> Totals {
+    let mut totals = Totals::default();
+    let mut pending = vec![root];
+    let mut directories = HashSet::new();
+    let mut local = HashSet::new();
+    let mut records = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !directories.insert(id) {
+            continue;
+        }
+        let Ok(dir) = ntfs.file(device, id) else {
+            continue;
+        };
+        if let Accounting::Allocated { block_size, .. } = accounting {
+            totals.bytes = totals.bytes.saturating_add(block_size);
+            totals.unique_bytes = totals.unique_bytes.saturating_add(block_size);
+        }
+        let Ok(index) = dir.directory_index(device) else {
+            continue;
+        };
+        let mut entries = index.entries();
+        records.clear();
+        while let Some(entry) = entries.next(device) {
+            let Ok(entry) = entry else { continue };
+            let Some(name) = best_filename(&entry) else {
+                continue;
+            };
+            if name == "." || name == ".." || (!hidden && name.starts_with('.')) {
+                continue;
+            }
+            let record = entry.file_reference().file_record_number();
+            if matches!(accounting, Accounting::Logical) && !records.insert(record) {
+                continue;
+            }
+            let Ok(child) = ntfs.file(device, record) else {
+                continue;
+            };
+            let reparse = is_reparse_point(&child, device);
+            if child.is_directory() && !reparse {
+                totals.dirs = totals.dirs.saturating_add(1);
+                pending.push(record);
+                continue;
+            }
+            match accounting {
+                Accounting::Logical if reparse => continue,
+                Accounting::Logical => {
+                    totals.bytes = totals
+                        .bytes
+                        .saturating_add(data_logical_size(&child, device));
+                }
+                Accounting::Allocated { block_size, shared } => {
+                    let include = shared.is_none() || local.insert(record);
+                    let global = shared
+                        .is_none_or(|seen| seen.lock().map_or(true, |mut set| set.insert(record)));
+                    if include || global {
+                        let size = data_allocated_size(&child, device, block_size);
+                        if include {
+                            totals.bytes = totals.bytes.saturating_add(size);
+                        }
+                        if global {
+                            totals.unique_bytes = totals.unique_bytes.saturating_add(size);
+                        }
+                    }
+                }
+                Accounting::CountsOnly => (),
+            }
+            totals.files = totals.files.saturating_add(1);
+        }
+    }
+    totals
+}
 
 pub fn data_logical_size(file: &ntfs::NtfsFile, device: &mut File) -> u64 {
     let Some(Ok(data_item)) = file.data(device, "") else {
