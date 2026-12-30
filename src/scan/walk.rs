@@ -149,8 +149,7 @@ pub fn read(
 
 /// For visitors that always stat entries themselves. Leave DT_UNKNOWN as
 /// Other so a failed lookup is handled per entry instead of ending the read.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(super) fn read_for_metadata(
+pub fn read_for_metadata(
     dir: &Path,
     visit: impl FnMut(&Entry<'_>) -> io::Result<Action>,
 ) -> io::Result<bool> {
@@ -197,7 +196,10 @@ fn read_inner<const RESOLVE_UNKNOWN: bool>(
                 FileType::RegularFile => EntryKind::File,
                 FileType::Symlink => EntryKind::Symlink,
                 FileType::Unknown if RESOLVE_UNKNOWN => {
-                    EntryKind::from_file_type(fs::symlink_metadata(dir.join(name))?.file_type())
+                    Entry::for_metadata(dir, fd.as_fd(), e.file_name())
+                        .metadata()?
+                        .0
+                        .kind
                 }
                 _ => EntryKind::Other,
             };
@@ -238,6 +240,142 @@ fn read_inner<const RESOLVE_UNKNOWN: bool>(
         }
     }
     Ok(true)
+}
+
+/// Walk pending physical directories without retaining open handles across
+/// levels. The callback selects child scope, skips a subtree with None, or
+/// aborts with its own error. Directory-read errors are never silently lost.
+pub fn walk_scoped<S, E>(
+    pending: &mut Vec<(PathBuf, S)>,
+    mut visit: impl FnMut(&Path, &S, io::Result<crate::MetadataSnapshot>) -> Result<Option<S>, E>,
+) -> Result<(), E> {
+    while let Some((dir, scope)) = pending.pop() {
+        let mut failure = None;
+        // Reuse the path buffer across siblings. Only pending directories
+        // outlive this callback.
+        let mut path = dir.clone();
+        let result = read_for_metadata(&dir, |entry| {
+            path.push(entry.name);
+            let meta = entry.metadata().map(|pair| pair.0);
+            let directory = meta.as_ref().is_ok_and(|m| m.kind.is_dir());
+            match visit(&path, &scope, meta) {
+                Ok(Some(child)) if directory => pending.push((path.clone(), child)),
+                Ok(_) => (),
+                Err(e) => {
+                    failure = Some(e);
+                    return Ok(Action::Prune);
+                }
+            }
+            path.pop();
+            Ok(Action::Visit)
+        });
+        if let Some(e) = failure {
+            return Err(e);
+        }
+        if let Err(e) = result {
+            visit(&dir, &scope, Err(e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort physical scan. Only directories need owned paths. A known
+/// regular file can still contribute to counts if its metadata disappeared.
+pub fn read_files(
+    dir: &Path,
+    include_hidden: bool,
+    pending: &mut Vec<PathBuf>,
+    mut file: impl FnMut(&OsStr, Option<u64>),
+) -> io::Result<()> {
+    read_for_metadata(dir, |entry| {
+        if !include_hidden && entry.name.as_encoded_bytes().starts_with(b".") {
+            return Ok(Action::Skip);
+        }
+        match entry.kind {
+            EntryKind::Directory => pending.push(entry.path()),
+            EntryKind::Symlink => (),
+            kind => match entry.metadata() {
+                Ok((meta, _)) if meta.kind.is_file() => file(entry.name, Some(meta.logical_size)),
+                Ok((meta, _)) if meta.kind.is_dir() => pending.push(entry.path()),
+                Err(_) if kind.is_file() => file(entry.name, None),
+                _ => (),
+            },
+        }
+        Ok(Action::Visit)
+    })?;
+    Ok(())
+}
+
+/// Reduce regular files with one accumulator per discovery stack, not one
+/// lock per file. As with for_each_file, unreadable descendants are skipped.
+pub fn fold_files<A: Default + Send>(
+    root: &Path,
+    threads: usize,
+    include_hidden: bool,
+    follow_root_file: bool,
+    add: impl Fn(&mut A, &OsStr, u64) + Sync,
+    merge: impl Fn(&mut A, A) + Sync,
+) -> A {
+    use std::sync::Mutex;
+    struct Partial<'a, A: Default, F: Fn(&mut A, A)> {
+        value: A,
+        total: &'a Mutex<A>,
+        merge: &'a F,
+    }
+    impl<A: Default, F: Fn(&mut A, A)> Drop for Partial<'_, A, F> {
+        fn drop(&mut self) {
+            (self.merge)(
+                &mut self.total.lock().unwrap(),
+                std::mem::take(&mut self.value),
+            );
+        }
+    }
+    let mut result = A::default();
+    let Ok(meta) = root.symlink_metadata() else {
+        return result;
+    };
+    let link = meta.is_symlink();
+    let meta = if link {
+        let Ok(target) = root.metadata() else {
+            return result;
+        };
+        target
+    } else {
+        meta
+    };
+    if meta.is_file() && (!link || follow_root_file) {
+        add(&mut result, root.as_os_str(), meta.len());
+    }
+    if !meta.is_dir() {
+        return result;
+    }
+    let start = if link {
+        root.join(".")
+    } else {
+        root.to_owned()
+    };
+    let total = Mutex::new(result);
+    let add = &add;
+    crate::discovery::adaptive_batches(
+        start,
+        threads,
+        |_| false,
+        || {
+            let mut local = Partial {
+                value: A::default(),
+                total: &total,
+                merge: &merge,
+            };
+            move |dir, pending| {
+                let _ = read_files(dir, include_hidden, pending, |name, bytes| {
+                    if let Some(bytes) = bytes {
+                        add(&mut local.value, name, bytes);
+                    }
+                });
+            }
+        },
+    );
+    total.into_inner().unwrap()
 }
 
 /// Methods can run concurrently in the caller's Rayon pool. Depth zero is
@@ -389,6 +527,32 @@ mod tests {
         fs::{MetadataExt, symlink},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn folded_files_skip_nested_links_and_respect_root_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("file"), b"abc").unwrap();
+        std::fs::create_dir(root.join(".hidden")).unwrap();
+        std::fs::write(root.join(".hidden/other"), b"abcd").unwrap();
+        std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("cycle")).unwrap();
+        let bytes = |path: &Path, hidden, follow| {
+            fold_files(
+                path,
+                4,
+                hidden,
+                follow,
+                |sum: &mut u64, _, n| *sum += n,
+                |sum, more| *sum += more,
+            )
+        };
+        assert_eq!(bytes(root, false, true), 3);
+        assert_eq!(bytes(root, true, false), 7);
+        assert_eq!(bytes(&root.join("link"), true, false), 0);
+        assert_eq!(bytes(&root.join("link"), true, true), 3);
+        assert_eq!(bytes(&root.join("cycle"), true, false), 7);
+    }
 
     #[test]
     fn serial_and_parallel_preserve_names_and_respect_boundaries() {
