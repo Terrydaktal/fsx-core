@@ -371,21 +371,7 @@ fn indexed_child_name(path: &str, prefix: &str) -> Option<OsString> {
 
 /// Return the canonical fsx cache directory.
 #[cfg(feature = "index")]
-pub fn cache_dir() -> Option<PathBuf> {
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(cache).join("fsx"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/fsx"))
-}
-
-/// Return the legacy Unearth cache directory for migration and read fallback.
-#[cfg(feature = "index")]
-pub fn legacy_cache_dir() -> Option<PathBuf> {
-    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(cache).join("unearth"));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache/unearth"))
-}
+pub use crate::snapshot::{cache_dir, legacy_cache_dir};
 
 /// Return the canonical shared index database path.
 #[cfg(feature = "index")]

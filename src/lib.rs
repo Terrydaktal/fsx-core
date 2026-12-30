@@ -30,6 +30,7 @@ pub mod path;
 pub mod path_cache;
 #[cfg(feature = "scan")]
 pub mod scan;
+pub mod snapshot;
 pub mod storage;
 #[cfg(feature = "terminal")]
 pub mod terminal;
