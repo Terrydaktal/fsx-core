@@ -15,6 +15,8 @@ mod listing;
 mod requested;
 #[cfg(feature = "index")]
 pub use requested::query_recursive_roots;
+#[cfg(feature = "scan")]
+pub use requested::query_visible_levels;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexFreshness {

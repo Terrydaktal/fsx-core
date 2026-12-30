@@ -35,6 +35,90 @@ pub fn query_recursive_roots(
         .collect()
 }
 
+/// Enumerate only the visible levels, then aggregate all visible directory
+/// roots in one read transaction. No stale or partial listing is returned.
+#[cfg(feature = "scan")]
+pub fn query_visible_levels(
+    request: &crate::scan::ScanRequest,
+) -> Option<crate::scan::DirectoryListing> {
+    use crate::scan::{SizeMode, SymlinkMode};
+    if !request.show_hidden
+        || request.symlinks != SymlinkMode::DoNotFollow
+        || request.max_depth.is_some()
+        || request.size_mode == SizeMode::Logical
+    {
+        return None;
+    }
+    let mut conn = Connection::open_with_flags(
+        database_read_path()?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .ok()?;
+    visible_levels(&mut conn, request)
+}
+
+#[cfg(feature = "scan")]
+fn visible_levels(
+    conn: &mut Connection,
+    request: &crate::scan::ScanRequest,
+) -> Option<crate::scan::DirectoryListing> {
+    use crate::scan::{Aggregate, DirectoryListing, HardlinkMode, SizeMode};
+    let limit = request.retain_depth?;
+    let root = &request.root;
+    if root.canonicalize().ok()? != *root {
+        return None;
+    }
+    let key = encode_lossless_path(root);
+    let proof = coverage_proof(conn, &key)?;
+    let mut result = DirectoryListing::default();
+    let mut roots = vec![root.clone()];
+    let mut pending = vec![(root.clone(), 0usize)];
+    while let Some((path, depth)) = pending.pop() {
+        if depth >= limit {
+            continue;
+        }
+        let mut children = Vec::new();
+        crate::scan::walk::read_for_metadata(&path, |entry| {
+            let child = entry.path();
+            let meta = child.symlink_metadata()?;
+            if meta.is_dir() {
+                if depth + 1 < limit {
+                    pending.push((child.clone(), depth + 1));
+                }
+                roots.push(child);
+            }
+            children.push((entry.name.to_owned(), meta));
+            Ok(crate::scan::walk::Action::Visit)
+        })
+        .ok()?;
+        result.children.insert(path, children);
+    }
+    let requests = PathRequests::new(roots);
+    let sizes = request.size_mode == SizeMode::Allocated;
+    let dedupe = request.hardlinks == HardlinkMode::DeduplicateCandidates;
+    let totals = query_canonical_roots(conn, &requests, dedupe, sizes)?;
+    if coverage_proof(conn, &key)? != proof {
+        return None;
+    }
+    for (id, path) in requests.paths() {
+        let stats = totals[id];
+        result.totals.insert(
+            path.to_owned(),
+            Aggregate {
+                allocated_size: if sizes { stats.allocated_size } else { 0 },
+                files: if request.count_files { stats.files } else { 0 },
+                dirs: if request.count_dirs {
+                    stats.dirs.checked_sub(1)?
+                } else {
+                    0
+                },
+                ..Aggregate::default()
+            },
+        );
+    }
+    Some(result)
+}
+
 fn canonical_requests(paths: &[PathBuf]) -> Option<(PathRequests, Vec<(PathBuf, PathBuf)>)> {
     let aliases = paths
         .iter()
@@ -409,6 +493,35 @@ mod tests {
         symlink("../a", root.join("b/link")).unwrap();
         let conn = index_fixture(root);
         (temp, conn)
+    }
+
+    #[cfg(feature = "scan")]
+    #[test]
+    fn visible_levels_match_live_and_reject_dirty_coverage() {
+        use crate::scan::*;
+        let (temp, mut conn) = fixture();
+        let request = ScanRequest {
+            root: temp.path().canonicalize().unwrap(),
+            retain_depth: Some(2),
+            count_dirs: true,
+            count_files: true,
+            size_mode: SizeMode::Allocated,
+            hardlinks: HardlinkMode::DeduplicateCandidates,
+            ..Default::default()
+        };
+        let live = physical_listing(&request).unwrap();
+        let indexed = visible_levels(&mut conn, &request).unwrap();
+        assert_eq!(live.totals.len(), indexed.totals.len());
+        for (path, total) in live.totals {
+            let actual = &indexed.totals[&path];
+            assert_eq!(
+                (actual.files, actual.dirs, actual.allocated_size),
+                (total.files, total.dirs, total.allocated_size),
+                "{path:?}"
+            );
+        }
+        conn.execute("UPDATE watch_state SET dirty=1", []).unwrap();
+        assert!(visible_levels(&mut conn, &request).is_none());
     }
 
     fn index_fixture(root: &Path) -> Connection {
