@@ -68,12 +68,47 @@ pub fn adaptive_batches<T: Send, V: FnMut(&T, &mut Vec<T>)>(
 }
 
 pub(super) fn scan_pending<T: Send, V: FnMut(&T, &mut Vec<T>)>(
-    mut pending: Vec<T>,
+    pending: Vec<T>,
     threads: usize,
     grain: usize,
     serial: impl Fn(&T) -> bool + Sync,
     make_visit: impl Fn() -> V + Sync,
 ) -> Option<rayon::ThreadPool> {
+    scan_with_pool(pending, threads, grain, serial, make_visit, || {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .ok()
+    })
+}
+
+/// Visit directory batches using a caller-owned pool. A nested request on
+/// that same pool stays serial, so it cannot starve its own workers.
+pub fn with_pool<T: Send>(
+    root: T,
+    pool: Option<&rayon::ThreadPool>,
+    visit: impl Fn(&T, &mut Vec<T>) + Sync,
+) {
+    let threads = pool
+        .filter(|p| p.current_thread_index().is_none())
+        .map_or(1, |p| p.current_num_threads());
+    scan_with_pool(vec![root], threads, 16, |_| false, || &visit, || pool);
+}
+
+/// Defer pool acquisition until the frontier is wide enough to split.
+/// Scans own their pool; repeated cleanup batches can borrow one instead.
+pub(super) fn scan_with_pool<
+    T: Send,
+    V: FnMut(&T, &mut Vec<T>),
+    P: std::borrow::Borrow<rayon::ThreadPool>,
+>(
+    mut pending: Vec<T>,
+    threads: usize,
+    grain: usize,
+    serial: impl Fn(&T) -> bool + Sync,
+    make_visit: impl Fn() -> V + Sync,
+    create: impl FnOnce() -> Option<P>,
+) -> Option<P> {
     let mut visit = make_visit();
     // A listing can arrive with an entire root's children already queued.
     // Check before popping: even the first directory may be very large.
@@ -81,15 +116,15 @@ pub(super) fn scan_pending<T: Send, V: FnMut(&T, &mut Vec<T>)>(
         let dir = pending.pop()?;
         visit_subtree(&dir, &mut pending, &serial, &mut visit);
     }
-    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads).build() else {
+    let Some(pool) = create() else {
         while let Some(dir) = pending.pop() {
             visit(&dir, &mut pending);
         }
         return None;
     };
     drop(visit);
-    let workers = &pool;
-    pool.scope(|scope| {
+    let workers = pool.borrow();
+    workers.scope(|scope| {
         let serial = &serial;
         let make_visit = &make_visit;
         let batch_size = pending.len().div_ceil(threads * 4);

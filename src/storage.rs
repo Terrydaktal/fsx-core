@@ -10,6 +10,41 @@ pub enum StorageKind {
     Unknown,
 }
 
+/// Automatic worker budgets. Explicit CLI limits always take precedence.
+#[derive(Clone, Copy, Debug)]
+pub enum Workload {
+    Search { default: usize },
+    Metadata,
+    Listing,
+    Ntfs,
+    Deletion,
+}
+
+impl Workload {
+    pub fn for_path(self, root: &Path) -> usize {
+        self.workers(
+            for_path(root),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )
+    }
+
+    pub fn workers(self, kind: StorageKind, available: usize) -> usize {
+        use StorageKind::*;
+        let cpus = available.max(1);
+        match (self, kind) {
+            (Self::Ntfs, _) => kind.scan_threads(cpus.min(4)),
+            (Self::Deletion, Hdd) => 1,
+            (Self::Deletion, Nvme) => cpus.min(8),
+            (Self::Deletion, _) => cpus.min(4),
+            (Self::Listing, Nvme) if cfg!(any(target_os = "linux", target_os = "android")) => {
+                cpus.min(32)
+            }
+            (Self::Search { default }, _) if kind != Nvme => kind.scan_threads(default.min(cpus)),
+            _ => kind.scan_threads(cpus.min(16)),
+        }
+    }
+}
+
 impl StorageKind {
     /// Apply only to automatic settings. The caller owns explicit overrides.
     pub fn scan_threads(self, default: usize) -> usize {
@@ -255,6 +290,20 @@ mod tests {
             super::endpoint_device(std::path::Path::new("")),
             super::endpoint_device(std::path::Path::new("."))
         );
+    }
+
+    #[test]
+    fn worker_budgets_match_workload() {
+        use super::Workload::*;
+        for work in [Search { default: 8 }, Listing, Metadata, Deletion, Ntfs] {
+            assert_eq!(work.workers(Hdd, 32), 1);
+            assert_eq!(work.workers(Nvme, 0), 1);
+            assert_eq!(work.workers(Nvme, 3), 3);
+        }
+        assert_eq!(Metadata.workers(Nvme, 32), 16);
+        assert_eq!(Search { default: 4 }.workers(Unknown, 32), 4);
+        assert_eq!(Deletion.workers(Ssd, 32), 4);
+        assert_eq!(Ntfs.workers(Nvme, 32), 4);
     }
 
     #[test]
