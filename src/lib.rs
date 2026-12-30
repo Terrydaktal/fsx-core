@@ -7,6 +7,7 @@
 pub mod build_info;
 #[cfg(feature = "colors")]
 pub mod colors;
+pub mod content;
 #[cfg(feature = "scan")]
 #[path = "scan/discovery.rs"]
 pub mod discovery;
