@@ -1,14 +1,14 @@
 {
-  "core": "966b9b6d71e2b412a5c18297d508c89304ff17e3",
+  "core": "535873e283b1b4ee9369fa0454c3c1c679505599",
   "core_url": "https://github.com/Terrydaktal/fsx-core.git",
   "tools": {
-    "tree": {"revision": "9530b7800a10b11b47776885ada042e8cf97d2cd", "binaries": {"TREE": "tree"}},
-    "twig": {"revision": "0fc1d61159876e04601cdf11920fecb7c0d3ac9a", "binaries": {"TWIG": "twig"}},
+    "tree": {"revision": "6c8736a57a4a9645a5150c567dfc3e88470fc10b", "binaries": {"TREE": "tree"}},
+    "twig": {"revision": "aaa85c076d0d0eb20ba647e1c8c85879e12ea118", "binaries": {"TWIG": "twig"}},
     "unearth": {
-      "revision": "23a62e941e336d6014fe2a50967d79f8f1f07dee",
+      "revision": "843f0dff13ff66cb758dc07a9c8b921c6cec7d31",
       "features": ["watcher"],
       "binaries": {"UNEARTH": "unearth", "FSXD": "fsxd", "UNEARTHD": "unearthd"}
     },
-    "copy": {"revision": "455a40d6a44df2a30d247b65d67f3dfd93215318", "binaries": {"COPY": "copy-rs"}}
+    "copy": {"revision": "fbcab2464832317414aedd6fa6a03d1914694179", "binaries": {"COPY": "copy-rs"}}
   }
 }
