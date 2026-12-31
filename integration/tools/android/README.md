@@ -2,7 +2,7 @@
 
 These scripts build the independent ARM64 tool repositories without `fsxd`
 or the index features. They use the sibling repos by default. Set
-`FSX_CHECKOUTS` to locate them elsewhere. Friz defaults to `~/Dev/friz`,
+`FSX_CHECKOUTS` to locate them elsewhere. Friz defaults to `$FSX_CHECKOUTS/friz`,
 or can be selected with `FRIZ_DIR`; no shortcut is needed. Friz still needs
 its own `fuzzy-rank` dependency.
 

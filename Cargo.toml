@@ -9,7 +9,7 @@ build = "build.rs"
 [features]
 default = []
 delete = ["dep:rayon", "dep:rustix"]
-scan = ["dep:jwalk", "dep:rayon", "dep:rustix"]
+scan = ["dep:rayon", "dep:rustix"]
 ignore = ["dep:ignore"]
 git = []
 terminal = []
@@ -20,7 +20,6 @@ index = ["dep:rusqlite"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ignore = { version = "0.4.25", optional = true }
-jwalk = { version = "0.8.1", optional = true }
 libc = "0.2.183"
 ntfs = { version = "0.4.0", optional = true }
 rayon = { version = "1.11.0", optional = true }

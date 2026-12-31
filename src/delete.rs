@@ -135,6 +135,21 @@ impl Directory {
     }
 
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with(root, OFlags::PATH).map(Self::from_file)
+    }
+
+    /// Pin a physical path without requesting directory read permission.
+    pub fn open_handle(path: &Path) -> io::Result<File> {
+        Self::open_with(path, OFlags::PATH)
+    }
+
+    /// Open the final directory for descriptor-relative metadata updates and
+    /// sync. No symlinks in any component; ancestors need search permission only.
+    pub fn open_for_sync(root: &Path) -> io::Result<File> {
+        Self::open_with(root, OFlags::RDONLY)
+    }
+
+    fn open_with(root: &Path, access: OFlags) -> io::Result<File> {
         if root.components().any(|c| c == Component::ParentDir) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -146,16 +161,45 @@ impl Directory {
         } else {
             root
         };
-        Ok(Self::from_file(
-            fs::openat2(
-                fs::CWD,
-                root,
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )?
-            .into(),
-        ))
+        // Some Android kernels disallow openat2 in the app sandbox. Keep
+        // O_PATH on the ancestors so traversing / needs no read permission.
+        #[cfg(not(target_os = "android"))]
+        match fs::openat2(
+            fs::CWD,
+            root,
+            access | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => return Ok(fd.into()),
+            Err(Errno::NOSYS) => {}
+            Err(err) => return Err(err.into()),
+        }
+        Self::open_by_component(root, access)
+    }
+
+    fn open_by_component(root: &Path, access: OFlags) -> io::Result<File> {
+        let physical = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let start = if root.is_absolute() { "/" } else { "." };
+        let mut fd = fs::open(start, physical | OFlags::PATH, Mode::empty())?;
+        for component in root.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::Normal(name) => {
+                    fd = fs::openat(&fd, name, physical | OFlags::PATH, Mode::empty())?
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "parent traversal",
+                    ));
+                }
+            }
+        }
+        if access != OFlags::PATH {
+            fd = fs::openat(&fd, ".", access | physical, Mode::empty())?;
+        }
+        Ok(fd.into())
     }
 
     fn resolve(&self, path: &Path, access: OFlags) -> io::Result<File> {
@@ -536,6 +580,23 @@ mod tests {
         assert_eq!(workers(StorageKind::Unknown, 32), 4);
         assert_eq!(workers(StorageKind::Ssd, 2), 2);
         assert_eq!(workers(StorageKind::Nvme, 32), 8);
+    }
+
+    #[test]
+    fn physical_handles_reject_symlinks_on_both_open_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::os::unix::fs::symlink("a", root.join("alias")).unwrap();
+        for rel in ["alias", "alias/b", "a/../a"] {
+            assert!(Directory::open_handle(&root.join(rel)).is_err());
+            assert!(Directory::open_for_sync(&root.join(rel)).is_err());
+            assert!(Directory::open_by_component(&root.join(rel), OFlags::PATH).is_err());
+        }
+        Directory::open_for_sync(&root.join("a/b"))
+            .unwrap()
+            .sync_all()
+            .unwrap();
     }
 
     #[test]

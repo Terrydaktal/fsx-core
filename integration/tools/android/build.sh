@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FSX_CHECKOUTS=${FSX_CHECKOUTS:-"$ROOT_DIR/../.."}
-FRIZ_DIR=$(realpath -e -- "${FRIZ_DIR:-"$HOME/Dev/friz"}")
+FRIZ_DIR=$(realpath -e -- "${FRIZ_DIR:-"$FSX_CHECKOUTS/friz"}")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
 FRIZ_TARGET_DIR=${FRIZ_CARGO_TARGET_DIR:-"$CARGO_TARGET_DIR"}
 TARGET=${ANDROID_TARGET:-aarch64-linux-android}

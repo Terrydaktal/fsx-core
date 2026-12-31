@@ -1,6 +1,7 @@
 //! Streaming searches with caller-owned filtering. No sorting, eager path
 //! construction for files, or retained tree. Children are only scheduled after
 //! the whole directory has been examined, so a marker can prune its siblings.
+use super::SymlinkMode;
 use crate::EntryKind;
 use std::{
     ffi::OsStr,
@@ -35,6 +36,8 @@ pub struct Entry<'a> {
     pub name: &'a OsStr,
     pub kind: EntryKind,
     #[cfg(any(target_os = "linux", target_os = "android"))]
+    untyped: bool,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fd: std::os::fd::BorrowedFd<'a>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     raw: &'a std::ffi::CStr,
@@ -52,9 +55,20 @@ impl<'a> Entry<'a> {
             dir,
             name: OsStr::from_bytes(raw.to_bytes()),
             kind: EntryKind::Other,
+            untyped: true,
             fd,
             raw,
         }
+    }
+
+    /// Resolve DT_UNKNOWN only after the caller has filtered the name.
+    /// A failure affects this name, not the rest of a streamed listing.
+    pub fn resolved_kind(&self) -> io::Result<EntryKind> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.untyped {
+            return Ok(self.metadata()?.0.kind);
+        }
+        Ok(self.kind)
     }
 
     pub fn path(&self) -> PathBuf {
@@ -144,7 +158,15 @@ pub fn read(
     device: Option<u64>,
     visit: impl FnMut(&Entry<'_>) -> io::Result<Action>,
 ) -> io::Result<bool> {
-    read_inner::<true>(dir, device, visit)
+    let mut visit = visit;
+    read_inner(dir, device, SymlinkMode::DoNotFollow, |mut entry| {
+        entry.kind = entry.resolved_kind()?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            entry.untyped = false;
+        }
+        visit(&entry)
+    })
 }
 
 /// For visitors that always stat entries themselves. Leave DT_UNKNOWN as
@@ -153,29 +175,46 @@ pub fn read_for_metadata(
     dir: &Path,
     visit: impl FnMut(&Entry<'_>) -> io::Result<Action>,
 ) -> io::Result<bool> {
-    read_inner::<false>(dir, None, visit)
+    read_names(dir, SymlinkMode::DoNotFollow, visit)
+}
+
+/// Stream borrowed names, delaying unknown-type lookups until resolved_kind().
+/// The symlink policy applies only to opening this directory, never to its
+/// entries. Following callers must supply their own ancestor/cycle policy.
+pub fn read_names(
+    dir: &Path,
+    links: SymlinkMode,
+    mut visit: impl FnMut(&Entry<'_>) -> io::Result<Action>,
+) -> io::Result<bool> {
+    read_inner(dir, None, links, |entry| visit(&entry))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn open_directory(dir: &Path) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, open};
-    Ok(open(
-        dir,
-        OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY,
-        Mode::empty(),
-    )?)
+    open_with(dir, SymlinkMode::DoNotFollow)
 }
 
-fn read_inner<const RESOLVE_UNKNOWN: bool>(
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_with(dir: &Path, links: SymlinkMode) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+    let mut flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY;
+    if links == SymlinkMode::DoNotFollow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    Ok(open(dir, flags, Mode::empty())?)
+}
+
+fn read_inner(
     dir: &Path,
     device: Option<u64>,
-    mut visit: impl FnMut(&Entry<'_>) -> io::Result<Action>,
+    links: SymlinkMode,
+    mut visit: impl FnMut(Entry<'_>) -> io::Result<Action>,
 ) -> io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use rustix::fs::{FileType, RawDir, fstat};
         use std::{mem::MaybeUninit, os::unix::ffi::OsStrExt};
-        let fd = open_directory(dir)?;
+        let fd = open_with(dir, links)?;
         if let Some(dev) = device
             && fstat(&fd)?.st_dev as u64 != dev
         {
@@ -195,18 +234,13 @@ fn read_inner<const RESOLVE_UNKNOWN: bool>(
                 FileType::Directory => EntryKind::Directory,
                 FileType::RegularFile => EntryKind::File,
                 FileType::Symlink => EntryKind::Symlink,
-                FileType::Unknown if RESOLVE_UNKNOWN => {
-                    Entry::for_metadata(dir, fd.as_fd(), e.file_name())
-                        .metadata()?
-                        .0
-                        .kind
-                }
                 _ => EntryKind::Other,
             };
-            if visit(&Entry {
+            if visit(Entry {
                 dir,
                 name,
                 kind,
+                untyped: e.file_type() == FileType::Unknown,
                 fd: fd.as_fd(),
                 raw: e.file_name(),
             })? == Action::Prune
@@ -217,7 +251,7 @@ fn read_inner<const RESOLVE_UNKNOWN: bool>(
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let meta = fs::symlink_metadata(dir)?;
+        let meta = super::root_metadata(dir, links)?;
         if meta.is_symlink() {
             return Ok(false);
         }
@@ -229,7 +263,7 @@ fn read_inner<const RESOLVE_UNKNOWN: bool>(
         }
         for e in fs::read_dir(dir)? {
             let e = e?;
-            if visit(&Entry {
+            if visit(Entry {
                 dir,
                 name: &e.file_name(),
                 kind: EntryKind::from_file_type(e.file_type()?),
@@ -279,15 +313,17 @@ pub fn walk_scoped<S, E>(
     Ok(())
 }
 
-/// Best-effort physical scan. Only directories need owned paths. A known
-/// regular file can still contribute to counts if its metadata disappeared.
+/// Queue physical directories and visit files without allocating file paths.
+/// Finish the directory after a missing metadata read, then return the first
+/// error. A known file can still contribute a name, but never a made-up size.
 pub fn read_files(
     dir: &Path,
     include_hidden: bool,
     pending: &mut Vec<PathBuf>,
     mut file: impl FnMut(&OsStr, Option<u64>),
 ) -> io::Result<()> {
-    read_for_metadata(dir, |entry| {
+    let mut missing = None;
+    let completed = read_for_metadata(dir, |entry| {
         if !include_hidden && entry.name.as_encoded_bytes().starts_with(b".") {
             return Ok(Action::Skip);
         }
@@ -297,13 +333,21 @@ pub fn read_files(
             kind => match entry.metadata() {
                 Ok((meta, _)) if meta.kind.is_file() => file(entry.name, Some(meta.logical_size)),
                 Ok((meta, _)) if meta.kind.is_dir() => pending.push(entry.path()),
-                Err(_) if kind.is_file() => file(entry.name, None),
+                Err(error) => {
+                    missing.get_or_insert(error);
+                    if kind.is_file() {
+                        file(entry.name, None);
+                    }
+                }
                 _ => (),
             },
         }
         Ok(Action::Visit)
     })?;
-    Ok(())
+    if !completed {
+        return Err(io::Error::other("directory changed during scan"));
+    }
+    missing.map_or(Ok(()), Err)
 }
 
 /// Reduce regular files with one accumulator per discovery stack, not one
@@ -316,7 +360,25 @@ pub fn fold_files<A: Default + Send>(
     add: impl Fn(&mut A, &OsStr, u64) + Sync,
     merge: impl Fn(&mut A, A) + Sync,
 ) -> A {
-    use std::sync::Mutex;
+    fold_files_checked(root, threads, include_hidden, follow_root_file, add, merge).0
+}
+
+/// Return partial results with the number of entries whose metadata or
+/// directory contents could not be read. Never invent a size for an error.
+pub fn fold_files_checked<A: Default + Send>(
+    root: &Path,
+    threads: usize,
+    include_hidden: bool,
+    follow_root_file: bool,
+    add: impl Fn(&mut A, &OsStr, u64) + Sync,
+    merge: impl Fn(&mut A, A) + Sync,
+) -> (A, u64) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    let errors = AtomicU64::new(0);
+    let pool = super::wide::WidePool::new(threads);
     struct Partial<'a, A: Default, F: Fn(&mut A, A)> {
         value: A,
         total: &'a Mutex<A>,
@@ -332,12 +394,12 @@ pub fn fold_files<A: Default + Send>(
     }
     let mut result = A::default();
     let Ok(meta) = root.symlink_metadata() else {
-        return result;
+        return (result, 1);
     };
     let link = meta.is_symlink();
     let meta = if link {
         let Ok(target) = root.metadata() else {
-            return result;
+            return (result, 1);
         };
         target
     } else {
@@ -347,7 +409,10 @@ pub fn fold_files<A: Default + Send>(
         add(&mut result, root.as_os_str(), meta.len());
     }
     if !meta.is_dir() {
-        return result;
+        return (
+            result,
+            u64::from(!meta.is_file() || (link && !follow_root_file)),
+        );
     }
     let start = if link {
         root.join(".")
@@ -356,6 +421,10 @@ pub fn fold_files<A: Default + Send>(
     };
     let total = Mutex::new(result);
     let add = &add;
+    let errors_ref = &errors;
+    let pool = &pool;
+    let publish = |batch| merge(&mut total.lock().unwrap(), batch);
+    let publish = &publish;
     crate::discovery::adaptive_batches(
         start,
         threads,
@@ -367,15 +436,33 @@ pub fn fold_files<A: Default + Send>(
                 merge: &merge,
             };
             move |dir, pending| {
-                let _ = read_files(dir, include_hidden, pending, |name, bytes| {
-                    if let Some(bytes) = bytes {
-                        add(&mut local.value, name, bytes);
+                let account = |entry: &Entry<'_>, value: &mut A, pending: &mut Vec<PathBuf>| {
+                    if !include_hidden && entry.name.as_encoded_bytes().starts_with(b".") {
+                        return;
                     }
-                });
+                    match entry.metadata() {
+                        Ok((m, _)) if m.kind.is_dir() => pending.push(entry.path()),
+                        Ok((m, _)) if m.kind.is_file() => add(value, entry.name, m.logical_size),
+                        Ok(_) => (),
+                        Err(_) => super::record_scan_error(errors_ref),
+                    }
+                };
+                if super::wide::read_directory(
+                    dir,
+                    pool,
+                    pending,
+                    &mut local.value,
+                    account,
+                    publish,
+                )
+                .is_err()
+                {
+                    super::record_scan_error(errors_ref);
+                }
             }
         },
     );
-    total.into_inner().unwrap()
+    (total.into_inner().unwrap(), errors.load(Ordering::Relaxed))
 }
 
 /// Methods can run concurrently in the caller's Rayon pool. Depth zero is
@@ -527,6 +614,54 @@ mod tests {
         fs::{MetadataExt, symlink},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn streaming_follows_only_an_explicit_directory_not_its_entries() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let alias = root.join("alias");
+        symlink(".", &alias).unwrap();
+        fs::write(root.join("visible"), b"").unwrap();
+        let mut seen = Vec::new();
+        assert!(
+            read_names(&alias, SymlinkMode::Follow, |entry| {
+                seen.push((entry.name.to_owned(), entry.resolved_kind()?));
+                Ok(Action::Visit)
+            })
+            .unwrap()
+        );
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&("visible".into(), EntryKind::File)));
+        assert!(seen.contains(&("alias".into(), EntryKind::Symlink)));
+        assert!(!matches!(
+            read_names(&alias, SymlinkMode::DoNotFollow, |_| panic!()),
+            Ok(true)
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn unknown_type_errors_can_be_handled_without_losing_siblings() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::write(root.join("visible"), b"").unwrap();
+        let mut seen = 0;
+        read_names(root, SymlinkMode::DoNotFollow, |entry| {
+            let missing = Entry::for_metadata(root, entry.fd, c"missing");
+            assert_eq!(
+                missing.resolved_kind().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                Entry::for_metadata(root, entry.fd, entry.raw).resolved_kind()?,
+                EntryKind::File
+            );
+            seen += 1;
+            Ok(Action::Visit)
+        })
+        .unwrap();
+        assert_eq!(seen, 1);
+    }
 
     #[test]
     fn folded_files_skip_nested_links_and_respect_root_policies() {

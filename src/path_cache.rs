@@ -20,47 +20,45 @@ pub struct RawPathCache {
     files_temp: PathBuf,
     dirs_final: PathBuf,
     files_final: PathBuf,
-    lock_path: PathBuf,
+    store: PathBuf,
     _lock: File,
 }
 
 impl RawPathCache {
     pub fn open() -> io::Result<Self> {
-        let cache_dir = cache_directory()?;
+        let dir = cache_directory()?;
         let pid = fish_pid_suffix();
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dirs_final = cache_dir.join(format!("universal-last-dirs-{pid}"));
-        let files_final = cache_dir.join(format!("universal-last-files-{pid}"));
-        let lock_path = cache_dir.join(format!(".universal-last-{pid}.lock"));
-        let dirs_temp = cache_dir.join(format!(".universal-last-dirs-{pid}.{nonce}.tmp"));
-        let files_temp = cache_dir.join(format!(".universal-last-files-{pid}.{nonce}.tmp"));
-        let lock = acquire_cache_lock(&lock_path)?;
-        let dirs_file = match open_secure_file(&dirs_temp) {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = std::fs::remove_file(&lock_path);
-                return Err(error);
-            }
-        };
-        let files_file = match open_secure_file(&files_temp) {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = std::fs::remove_file(&dirs_temp);
-                let _ = std::fs::remove_file(&lock_path);
-                return Err(error);
-            }
-        };
+        Self::at(
+            dir.join(format!(".universal-last-{pid}.store")),
+            dir.join(format!("universal-last-dirs-{pid}")),
+            dir.join(format!("universal-last-files-{pid}")),
+        )
+    }
+
+    fn at(store: PathBuf, dirs_final: PathBuf, files_final: PathBuf) -> io::Result<Self> {
+        private_directory(&store)?;
+        // The directory inode is permanent. A crash releases this lock
+        // without leaving a stale PID, and no writer ever unlinks the lock.
+        let lock = File::open(&store)?;
+        #[cfg(unix)]
+        if !crate::lease::try_exclusive(&lock)? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        #[cfg(not(unix))]
+        return Err(io::ErrorKind::Unsupported.into());
+        let stage = store.join("next");
+        private_directory(&stage)?;
+        let dirs_temp = stage.join("dirs");
+        let files_temp = stage.join("files");
+        let (dirs, files) = create_pair(&dirs_temp, &files_temp)?;
         Ok(Self {
-            dirs: BufWriter::new(dirs_file),
-            files: BufWriter::new(files_file),
+            dirs,
+            files,
             dirs_temp,
             files_temp,
             dirs_final,
             files_final,
-            lock_path,
+            store,
             _lock: lock,
         })
     }
@@ -78,13 +76,9 @@ impl RawPathCache {
     }
 
     /// Publish the accumulated paths durably, then start a new batch.
-    /// Consumers ending an invocation should use `finish` instead.
     pub fn flush(&mut self) -> io::Result<()> {
         self.publish()?;
-        self.dirs_temp = next_temp_path(&self.dirs_final)?;
-        self.files_temp = next_temp_path(&self.files_final)?;
-        self.dirs = BufWriter::new(open_secure_file(&self.dirs_temp)?);
-        self.files = BufWriter::new(open_secure_file(&self.files_temp)?);
+        (self.dirs, self.files) = create_pair(&self.dirs_temp, &self.files_temp)?;
         Ok(())
     }
 
@@ -93,36 +87,143 @@ impl RawPathCache {
         self.files.flush()?;
         self.dirs.get_ref().sync_all()?;
         self.files.get_ref().sync_all()?;
-        std::fs::rename(&self.dirs_temp, &self.dirs_final)?;
-        std::fs::rename(&self.files_temp, &self.files_final)?;
-        if let Some(parent) = self.dirs_final.parent() {
-            File::open(parent)?.sync_all()?;
+        let current = self.store.join("current");
+        let next = self.store.join("next");
+        private_directory(&current)?;
+        File::open(&next)?.sync_all()?;
+        // Both public paths resolve through one directory. Migrate old flat
+        // files without changing their contents until the exchange commits.
+        let files = [(&self.dirs_final, "dirs"), (&self.files_final, "files")];
+        for (path, name) in files {
+            prepare_public_path(path, &current, name)?;
         }
-        Ok(())
+        File::open(&current)?.sync_all()?;
+        File::open(&self.store)?.sync_all()?;
+        File::open(self.store.parent().unwrap())?.sync_all()?;
+        exchange(&next, &current)?;
+        self._lock.sync_all()
     }
 }
 
 impl Drop for RawPathCache {
     fn drop(&mut self) {
+        // After publication next/ is the previous generation.
         let _ = std::fs::remove_file(&self.dirs_temp);
         let _ = std::fs::remove_file(&self.files_temp);
-        let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
-fn next_temp_path(final_path: &Path) -> io::Result<PathBuf> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    Ok(final_path.with_file_name(format!(
-        ".{}.{}.tmp",
-        final_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("paths"),
-        nonce
-    )))
+fn create_pair(dirs: &Path, files: &Path) -> io::Result<(BufWriter<File>, BufWriter<File>)> {
+    for path in [dirs, files] {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    let first = open_secure_file(dirs)?;
+    match open_secure_file(files) {
+        Ok(second) => Ok((BufWriter::new(first), BufWriter::new(second))),
+        Err(e) => {
+            let _ = std::fs::remove_file(dirs);
+            Err(e)
+        }
+    }
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if let Err(e) = builder.create(path)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(io::Error::other("raw path cache must be a real directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "raw path cache has a different owner",
+            ));
+        }
+        if meta.mode() & 0o777 != 0o700 {
+            set_private_directory(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_public_path(path: &Path, current: &Path, name: &str) -> io::Result<()> {
+    let slot = current.join(name);
+    let target = slot
+        .strip_prefix(path.parent().unwrap())
+        .map_err(io::Error::other)?;
+    match path.symlink_metadata() {
+        Ok(m) if m.is_symlink() && path.read_link()? == target => return Ok(()),
+        Ok(m) if m.is_file() => {
+            use std::os::unix::fs::MetadataExt;
+            match slot.symlink_metadata() {
+                Ok(old) if old.dev() == m.dev() && old.ino() == m.ino() => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::hard_link(path, &slot)?,
+                _ => return Err(io::Error::other("conflicting raw path cache generation")),
+            }
+            File::open(current)?.sync_all()?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        _ => return Err(io::Error::other("unexpected raw path cache file type")),
+    }
+    let temp = current.parent().unwrap().join(format!(".{name}.link"));
+    if let Err(e) = std::fs::remove_file(&temp)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    std::os::unix::fs::symlink(target, &temp)?;
+    std::fs::rename(temp, path)
+}
+
+#[cfg(not(unix))]
+fn prepare_public_path(_: &Path, _: &Path, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exchange(stage: &Path, current: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(stage.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(current.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated path buffers live through the syscall.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn write_path(writer: &mut BufWriter<File>, path: &Path) -> io::Result<()> {
@@ -170,31 +271,7 @@ fn cache_directory() -> io::Result<PathBuf> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
     let cache_dir = Path::new("/tmp").join(format!("fzf-history-{user}"));
-    match std::fs::symlink_metadata(&cache_dir) {
-        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "raw path cache directory is not a real directory",
-            ));
-        }
-        Ok(metadata) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.uid() != unsafe { libc::getuid() } {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "raw path cache directory is not owned by the current user",
-                    ));
-                }
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&cache_dir)?;
-        }
-        Err(error) => return Err(error),
-    }
-    set_private_directory(&cache_dir)?;
+    private_directory(&cache_dir)?;
     Ok(cache_dir)
 }
 
@@ -215,43 +292,6 @@ fn open_secure_file(path: &Path) -> io::Result<File> {
     {
         options.open(path)
     }
-}
-
-fn acquire_cache_lock(path: &Path) -> io::Result<File> {
-    for _ in 0..3 {
-        match open_secure_file(path) {
-            Ok(mut file) => {
-                writeln!(file, "{}", std::process::id())?;
-                file.sync_all()?;
-                return Ok(file);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let observed = std::fs::read_to_string(path).unwrap_or_default();
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                let owner_alive = {
-                    let pid = observed.trim().parse::<u32>().ok();
-                    pid.is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
-                };
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let owner_alive = false;
-                if owner_alive {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "raw path cache is already being written",
-                    ));
-                }
-                if std::fs::read_to_string(path).unwrap_or_default() != observed {
-                    continue;
-                }
-                let _ = std::fs::remove_file(path);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "raw path cache lock is busy",
-    ))
 }
 
 fn set_private_directory(path: &Path) -> io::Result<()> {
@@ -297,19 +337,12 @@ mod tests {
     use super::*;
 
     fn private_cache(directory: &Path) -> RawPathCache {
-        let dirs_temp = directory.join("dirs.tmp");
-        let files_temp = directory.join("files.tmp");
-        let lock_path = directory.join("writer.lock");
-        RawPathCache {
-            dirs: BufWriter::new(open_secure_file(&dirs_temp).unwrap()),
-            files: BufWriter::new(open_secure_file(&files_temp).unwrap()),
-            dirs_temp,
-            files_temp,
-            dirs_final: directory.join("dirs"),
-            files_final: directory.join("files"),
-            _lock: acquire_cache_lock(&lock_path).unwrap(),
-            lock_path,
-        }
+        RawPathCache::at(
+            directory.join(".store"),
+            directory.join("dirs"),
+            directory.join("files"),
+        )
+        .unwrap()
     }
 
     fn directory_names(directory: &Path) -> Vec<String> {
@@ -336,7 +369,10 @@ mod tests {
             std::fs::read(fixture.path().join("files")).unwrap(),
             b"/tmp/file with space\n"
         );
-        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+        assert_eq!(
+            directory_names(fixture.path()),
+            vec![".store", "dirs", "files"]
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -360,7 +396,17 @@ mod tests {
         cache.write_dir(Path::new("/first/dir")).unwrap();
         cache.write_file(Path::new("/first/file")).unwrap();
         cache.flush().unwrap();
-        assert!(cache.lock_path.exists());
+        assert_eq!(
+            RawPathCache::at(
+                cache.store.clone(),
+                cache.dirs_final.clone(),
+                cache.files_final.clone()
+            )
+            .err()
+            .expect("another writer acquired the active cache")
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(cache.dirs_temp.exists());
         assert!(cache.files_temp.exists());
         assert_eq!(std::fs::read(&cache.files_final).unwrap(), b"/first/file\n");
@@ -375,7 +421,21 @@ mod tests {
             std::fs::read(fixture.path().join("files")).unwrap(),
             b"/second/file\n"
         );
-        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+        assert_eq!(
+            directory_names(fixture.path()),
+            vec![".store", "dirs", "files"]
+        );
+    }
+
+    #[test]
+    fn failed_second_slot_cannot_replace_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dirs"), b"/old/\n").unwrap();
+        std::fs::create_dir(dir.path().join("files")).unwrap();
+        let mut cache = private_cache(dir.path());
+        cache.write_dir(Path::new("/new/")).unwrap();
+        assert!(cache.finish().is_err());
+        assert_eq!(std::fs::read(dir.path().join("dirs")).unwrap(), b"/old/\n");
     }
 
     #[test]
@@ -386,11 +446,8 @@ mod tests {
         cache.write_file(Path::new("/tmp/file")).unwrap();
         std::fs::create_dir(&cache.files_final).unwrap();
         assert!(cache.finish().is_err());
-        assert_eq!(
-            std::fs::read(fixture.path().join("dirs")).unwrap(),
-            b"/tmp/dir\n"
-        );
-        assert_eq!(directory_names(fixture.path()), vec!["dirs", "files"]);
+        assert!(!fixture.path().join("dirs").exists());
+        assert!(!fixture.path().join(".store/next/dirs").exists());
     }
 
     #[cfg(unix)]

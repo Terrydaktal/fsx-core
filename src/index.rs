@@ -13,10 +13,10 @@ use std::path::{Component, Path};
 mod listing;
 #[cfg(feature = "index")]
 mod requested;
-#[cfg(feature = "index")]
-pub use requested::query_recursive_roots;
 #[cfg(feature = "scan")]
 pub use requested::query_visible_levels;
+#[cfg(feature = "index")]
+pub use requested::{CoverageProof, query_prepared_roots, query_recursive_roots, watch_coverage};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexFreshness {
@@ -59,6 +59,102 @@ pub struct RecursiveStats {
     pub allocated_size: u64,
     pub files: u64,
     pub dirs: u64,
+}
+
+#[cfg(feature = "index")]
+impl RecursiveStats {
+    /// Inotify on a directory misses writes via an unwatched hardlink.
+    /// Only probe groups that the watcher cannot fully account for.
+    pub fn aliases_current(conn: &rusqlite::Connection, watch: &str) -> bool {
+        Self::aliases_current_under(conn, watch, watch)
+    }
+
+    /// An unrelated inode elsewhere in a large watch must not force a
+    /// live scan. Match *any* member under the requested subtree, not just
+    /// the representative (which may be in a different directory).
+    pub fn aliases_current_under(conn: &rusqlite::Connection, watch: &str, root: &str) -> bool {
+        fn check(conn: &rusqlite::Connection, watch: &str, root: &str) -> Option<()> {
+            let some = conn
+                .prepare_cached("SELECT 1 FROM watch_alias_checks WHERE root=?1 LIMIT 1")
+                .ok()?
+                .exists([watch])
+                .ok()?;
+            if !some {
+                return Some(());
+            }
+            let mut stmt = conn.prepare_cached(if root==watch {
+                "SELECT path,value,device,inode,link_count,size,allocated_size,mtime
+                 FROM watch_alias_probes WHERE root=?1"
+            } else {
+                "SELECT path,value,device,inode,link_count,size,allocated_size,mtime
+                 FROM watch_alias_probes WHERE root=?1 AND (device,inode) IN (
+                    SELECT e.device,e.inode FROM dirs d CROSS JOIN entries e INDEXED BY idx_entries_hardlink_candidates
+                    ON e.dir_id=d.id WHERE e.kind<>1 AND e.link_count>1
+                    AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)))"
+            }).ok()?;
+            let mut rows = if root == watch {
+                stmt.query([watch])
+            } else {
+                stmt.query(rusqlite::params![
+                    watch,
+                    root,
+                    format!("{root}/"),
+                    format!("{root}0")
+                ])
+            }
+            .ok()?;
+            let watched = crate::path::decode_lossless_path(watch);
+            if !watched.is_absolute()
+                || watched
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            while let Some(row) = rows.next().ok()? {
+                let mut path =
+                    crate::path::decode_lossless_path(row.get_ref(0).ok()?.as_str().ok()?);
+                let name = crate::path::decode_lossless_path(row.get_ref(1).ok()?.as_str().ok()?);
+                if !path.starts_with(&watched)
+                    || path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    || name.file_name()? != name.as_os_str()
+                {
+                    return None;
+                }
+                path.push(name);
+                let m = crate::metadata::metadata_snapshot_for(&path).ok()?;
+                let modified = match m.modified?.duration_since(SystemTime::UNIX_EPOCH) {
+                    Ok(delta) => i64::try_from(delta.as_nanos()).ok()?,
+                    Err(before) => -i64::try_from(before.duration().as_nanos()).ok()?,
+                };
+                if m.device? != row.get::<_, u64>(2).ok()?
+                    || m.inode? != row.get::<_, u64>(3).ok()?
+                    || m.links? != row.get::<_, u64>(4).ok()?
+                    || m.logical_size != row.get::<_, u64>(5).ok()?
+                    || m.allocated_size != row.get::<_, u64>(6).ok()?
+                    || modified != row.get::<_, i64>(7).ok()?
+                {
+                    return None;
+                }
+            }
+            Some(())
+        }
+        // Older daemons have no probe view. Trust only fully accounted-for
+        // groups inside this watch; an incomplete group needs a live scan.
+        if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='watch_alias_probes')",
+            [],|r|r.get::<_,bool>(0)).unwrap_or(false) {
+            conn.query_row("SELECT 1 FROM watch_alias_roots WHERE root=?1", [watch], |_| Ok(())).is_ok() && check(conn, watch, root).is_some()
+        } else {
+            let prefix = if watch == "/" { "/".to_owned() } else { format!("{watch}/") };
+            let end = format!("{}0",watch.trim_end_matches('/'));
+            conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM entries e JOIN dirs d ON d.id=e.dir_id
+                WHERE e.link_count>1 AND e.kind<>1 AND (d.path=?1 OR (d.path>=?2 AND d.path<?3))
+                GROUP BY e.device,e.inode HAVING count(*)<>max(e.link_count) OR min(e.link_count)<>max(e.link_count))",
+                rusqlite::params![watch,prefix,end],|r|r.get::<_,bool>(0)).unwrap_or(false)
+        }
+    }
 }
 
 #[cfg(feature = "index")]
@@ -212,6 +308,9 @@ fn query_recursive_stats_connection(
     let prefix_end = format!("{}0", prefix.trim_end_matches('/'));
     let tx = conn.transaction().ok()?;
     let proof = requested::coverage_proof(&tx, &root_key)?;
+    if require_sizes && !RecursiveStats::aliases_current_under(&tx, &proof.root, &root_key) {
+        return None;
+    }
     let stats_ready: bool = tx
         .query_row(
             "SELECT EXISTS(
@@ -242,12 +341,13 @@ fn query_recursive_stats_connection(
 
     for entry in std::fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
-        let is_dir = entry.file_type().ok()?.is_dir();
-        if !is_dir && top_entries.is_none() {
+        if top_entries.is_none() && !entry.file_type().ok()?.is_dir() {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-        if is_dir {
+        // DirEntry::metadata is no-follow. On Unix it can use the open
+        // directory descriptor instead of rebuilding a path per child.
+        let metadata = entry.metadata().ok()?;
+        if metadata.is_dir() {
             let child = batch.children.entry(entry.file_name()).or_default();
             child.allocated_size = child
                 .allocated_size
@@ -317,21 +417,16 @@ fn deduct_duplicate_hardlinks(
     let mut stmt = conn
         .prepare(hardlink_query(conn, root, batch.root.dirs))
         .ok()?;
-    let rows = stmt
-        .query_map(rusqlite::params![root, prefix, prefix_end], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<i64>>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })
+    let mut rows = stmt
+        .query(rusqlite::params![root, prefix, prefix_end])
         .ok()?;
     let mut root_seen = HashSet::new();
     let mut child_seen: HashMap<OsString, HashSet<(i64, i64)>> = HashMap::new();
-    for row in rows {
-        let (parent, device, inode, allocated_size) = row.ok()?;
-        let (device, inode, allocated_size) = (device?, inode?, allocated_size?);
+    while let Some(row) = rows.next().ok()? {
+        let parent = row.get_ref(0).ok()?.as_str().ok()?;
+        let device: i64 = row.get(1).ok()?;
+        let inode: i64 = row.get(2).ok()?;
+        let allocated_size: i64 = row.get(3).ok()?;
         if device < 0 || inode < 0 || allocated_size < 0 {
             return None;
         }
@@ -340,16 +435,31 @@ fn deduct_duplicate_hardlinks(
             batch.root.allocated_size = batch
                 .root
                 .allocated_size
-                .saturating_sub(allocated_size as u64);
+                .checked_sub(allocated_size as u64)?;
         }
         if parent == root {
             continue;
         }
-        let name = indexed_child_name(&parent, prefix)?;
-        let seen = child_seen.entry(name.clone()).or_default();
+        let component = parent
+            .strip_prefix(prefix)?
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())?;
+        let decoded;
+        let name = if component.contains('%') {
+            decoded = indexed_child_name(parent, prefix)?;
+            decoded.as_os_str()
+        } else {
+            std::ffi::OsStr::new(component)
+        };
+        let seen = if let Some(seen) = child_seen.get_mut(name) {
+            seen
+        } else {
+            child_seen.entry(name.to_owned()).or_default()
+        };
         if !seen.insert(identity) {
-            let child = batch.children.get_mut(&name)?;
-            child.allocated_size = child.allocated_size.saturating_sub(allocated_size as u64);
+            let child = batch.children.get_mut(name)?;
+            child.allocated_size = child.allocated_size.checked_sub(allocated_size as u64)?;
         }
     }
     Some(())
@@ -412,31 +522,40 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(feature = "index")]
+#[cfg(all(test, feature = "index"))]
 fn process_starttime(pid: i64) -> Option<i64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-#[cfg(feature = "index")]
-fn watcher_owner_is_alive(pid: Option<i64>, boot_id: Option<&str>, starttime: Option<i64>) -> bool {
-    let (Some(pid), Some(expected_boot), Some(expected_start)) = (pid, boot_id, starttime) else {
-        return false;
-    };
-    let current_boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
-    current_boot == expected_boot && process_starttime(pid) == Some(expected_start)
+    crate::process::starttime(u32::try_from(pid).ok()?).and_then(|t| i64::try_from(t).ok())
 }
 
 #[cfg(all(test, feature = "index"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_probes_scope_by_membership_not_representative() {
+        // The representative is deliberately invalid. A query for a sibling
+        // must not touch it, but *both* subtrees containing a member must.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("
+            CREATE TABLE watch_alias_roots(root TEXT PRIMARY KEY);
+            CREATE TABLE watch_alias_checks(root TEXT, device INTEGER, inode INTEGER);
+            CREATE VIEW watch_alias_probes AS SELECT root,'../invalid' path,'name' value,device,inode,3 link_count,0 size,0 allocated_size,0 mtime FROM watch_alias_checks;
+            CREATE TABLE dirs(id INTEGER PRIMARY KEY,path TEXT UNIQUE);
+            CREATE TABLE entries(dir_id INTEGER,device INTEGER,inode INTEGER,kind INTEGER,link_count INTEGER);
+            CREATE INDEX idx_entries_hardlink_candidates ON entries(dir_id,device,inode) WHERE link_count > 1 AND kind <> 1;
+            INSERT INTO watch_alias_roots VALUES('/test');
+            INSERT INTO watch_alias_checks VALUES('/test',7,11);
+            INSERT INTO dirs VALUES(1,'/test/one'),(2,'/test/two/nested'),(3,'/test/tw');
+            INSERT INTO entries VALUES(1,7,11,0,3),(2,7,11,0,3),(3,8,11,0,2);
+        ").unwrap();
+        for root in ["/test", "/test/one", "/test/two", "/test/two/nested"] {
+            assert!(!RecursiveStats::aliases_current_under(&conn, "/test", root));
+        }
+        assert!(RecursiveStats::aliases_current_under(
+            &conn, "/test", "/test/tw"
+        ));
+        assert!(!RecursiveStats::aliases_current(&conn, "/other"));
+    }
 
     #[test]
     fn grouped_stats_return_one_row_per_child_and_preserve_missing_metadata() {

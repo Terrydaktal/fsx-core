@@ -52,6 +52,7 @@ def main() -> int:
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     parser.add_argument("--files", type=int, default=4096)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--trace-costs", action="store_true", help="also check Linux strace budgets on a local filesystem")
     parser.add_argument("--only-twig", action="store_true",
                         help="measure just Twig, including coloured/hyperlinked long size listings")
     args = parser.parse_args()
@@ -80,9 +81,10 @@ def main() -> int:
             path = parent / f"item-{i:06d}"
             path.write_bytes(bytes([i % 251]) * (64 + i % 1024))
             expected_files.add(str(path))
+        targets = sorted(expected_files)
         for i in range(min(64, args.files)):
             path = source / f"hardlink-{i:04d}"
-            path.hardlink_to(Path(sorted(expected_files)[i]))
+            path.hardlink_to(Path(targets[i]))
             expected_files.add(str(path))
 
         wide = root / "wide-files"
@@ -125,6 +127,7 @@ def main() -> int:
         workloads = {
             "twig-live-sizes": ("twig", ["-aS", "--color=never", str(source)]),
             "tree-truncated-size-counts": ("tree", ["-Sc", "-L", "3", "-T", "4", str(source)]),
+            "unearth-sparse-match": ("unearth", ["--live", "--file", "--color=never", "item-000000", str(source)]),
             "unearth-styled-files": ("unearth", ["--live", "--file", "--color=always", "*", str(source)]),
             "unearth-overlapping-sizes": ("unearth", ["--live", "--dir", "--sizes", "*", str(source)]),
             "unearth-name-top-k-sizes": ("unearth", ["--live", "--dir", "--sizes", "--sort", "name", "asc", "--limit", "5", "*", str(source)]),
@@ -149,6 +152,8 @@ def main() -> int:
                 output_text = CONTROLS.sub("", output_path.read_text())
                 if name in ("twig-live-la-s", "twig-live-la-s-wide"):
                     presentation_hashes.add(validate_long_listing(name, output_path, output_text))
+                elif name == "unearth-sparse-match":
+                    assert output_text.splitlines() == [str(source / "bucket-0000/target/nested/item-000000")], name
                 elif name == "unearth-styled-files":
                     assert set(output_text.splitlines()) == expected_files, name
                 elif name == "unearth-overlapping-sizes":
@@ -163,6 +168,10 @@ def main() -> int:
                     assert copied == expected, name
                     for relative in expected:
                         assert (source / relative).read_bytes() == (destination / relative).read_bytes(), relative
+                    for i, target in enumerate(targets[:64]):
+                        alias = destination / f"hardlink-{i:04d}"
+                        assert alias.samefile(destination / Path(target).relative_to(source)), alias
+                        assert not alias.samefile(target), alias
                 elif name == "twig-overlapping-roots":
                     assert len(output_text.splitlines()) == len(overlapping), name
                 elif name == "unearth-long-coloured-names":
@@ -174,6 +183,9 @@ def main() -> int:
             if presentation_hashes:
                 assert len(presentation_hashes) == 1, (name, "unstable presentation")
                 report["workloads"][name]["presentation_sha256"] = presentation_hashes.pop()
+        if args.trace_costs:
+            from resource_checks import measure_costs
+            report["syscalls"] = measure_costs(binaries, env)
         assert not (root / "missing-index.sqlite3").exists(), "live workload created an index"
 
         indexed_env = {**env, "FSX_INDEX_DB": str(root / "index.sqlite3")}

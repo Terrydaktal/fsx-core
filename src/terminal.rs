@@ -20,23 +20,58 @@ impl OutputMode {
     }
 }
 
-pub fn escape_terminal_text(text: &str) -> Cow<'_, str> {
-    if !text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
-        return Cow::Borrowed(text);
+/// Preserve the command's existing spelling of unprintable filenames.
+#[derive(Clone, Copy)]
+pub enum EscapeStyle {
+    Hex,
+    Unicode,
+}
+
+impl EscapeStyle {
+    #[inline]
+    fn needs_escape(self, text: &str) -> bool {
+        text.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || (matches!(self, Self::Unicode)
+                && !text.is_ascii()
+                && text.chars().any(char::is_control))
     }
-    let mut output = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\u{0}'..='\u{1f}' | '\u{7f}' => {
-                output.push_str(&format!("\\x{:02x}", character as u32));
-            }
-            _ => output.push(character),
+
+    pub fn append(self, out: &mut String, text: &str) {
+        if self.needs_escape(text) {
+            self.append_slow(out, text)
+        } else {
+            out.push_str(text)
         }
     }
-    Cow::Owned(output)
+
+    fn append_slow(self, out: &mut String, text: &str) {
+        use std::fmt::Write;
+        for ch in text.chars() {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{7f}' => out.push_str("\\x7f"),
+                ch if matches!(self, Self::Unicode) && ch.is_control() => {
+                    write!(out, "\\u{{{:x}}}", ch as u32).unwrap();
+                }
+                '\0'..='\u{1f}' => write!(out, "\\x{:02x}", ch as u32).unwrap(),
+                _ => out.push(ch),
+            }
+        }
+    }
+    pub fn escape(self, text: &str) -> Cow<'_, str> {
+        if !self.needs_escape(text) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        self.append_slow(&mut out, text);
+        Cow::Owned(out)
+    }
+}
+
+pub fn escape_terminal_text(text: &str) -> Cow<'_, str> {
+    EscapeStyle::Hex.escape(text)
 }
 
 pub fn dim_text(text: &str, enabled: bool) -> String {
@@ -361,6 +396,21 @@ fn osc8_wrap_close() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_spellings_append_without_changing_plain_unicode() {
+        let input = "a\0\x1b\t\n\r\x7f\u{85}∆";
+        for (style, expected) in [
+            (EscapeStyle::Unicode, r"a\u{0}\u{1b}\t\n\r\x7f\u{85}∆"),
+            (EscapeStyle::Hex, "a\\x00\\x1b\\t\\n\\r\\x7f\u{85}∆"),
+        ] {
+            assert_eq!(style.escape(input), expected);
+            let mut row = String::from("row:");
+            style.append(&mut row, input);
+            assert_eq!(&row[4..], expected);
+            assert!(matches!(style.escape("工程"), Cow::Borrowed(_)));
+        }
+    }
 
     #[test]
     fn unique_links_do_not_accumulate_leaf_paths_or_unbounded_parents() {

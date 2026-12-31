@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import unittest
 
 try:
@@ -15,6 +16,65 @@ class CrossToolOutputContractTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.fixture.close()
+
+    def test_git_parent_priorities_and_rename_sources_match(self) -> None:
+        # A deterministic porcelain producer avoids editing any real Git index.
+        root = self.fixture.mkdir("git-root")
+        self.fixture.mkdir("git-root/.git")
+        for name in ("conflict/a", "mixed/a", "mixed/b", "src/keep", "dst/new"):
+            self.fixture.write(f"git-root/{name}")
+        provider = self.fixture.write("provider/git", (
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "if 'rev-parse' in sys.argv: print(os.environ['FIXTURE_REPOSITORY'])\n"
+            "elif 'status' in sys.argv:\n"
+            "    sys.stdout.buffer.write(b'AA conflict/a\\0AM mixed/a\\0MD mixed/b\\0R  dst/new\\0src/old\\0')\n"
+            "else: sys.exit(1)\n"
+        ), executable=True)
+        env = {"PATH": f"{provider.parent}{os.pathsep}{os.environ['PATH']}",
+               "FIXTURE_REPOSITORY": str(root)}
+        for tool in ("tree", "twig"):
+            with self.subTest(tool=tool):
+                result = run_tool(tool, ["--git", "--color=never", "--hyperlink=never", root], env=env)
+                self.assertEqual(result.returncode, 0, result.plain)
+                for name, status in (("conflict", "UU"), ("mixed", "MD"), ("src", "R-"), ("dst", "R-")):
+                    row = next(line for line in result.plain.splitlines() if line.rstrip("/").endswith(name))
+                    self.assertEqual(row.split()[0], status, result.plain)
+
+    @unittest.skipIf(os.geteuid() == 0, "requires an unprivileged directory reader")
+    def test_partial_totals_are_not_reported_as_complete(self) -> None:
+        root = self.fixture.mkdir("probe")
+        src = self.fixture.write("elsewhere/source", "copy")
+        good = self.fixture.write("probe/partdir/good/file", "x" * 13)
+        restricted = self.fixture.write("probe/partdir/blocked/file", "y" * 56).parent
+        commands = [
+            ("unearth", ["--live", "--sizes", "-R", "partdir", root]),
+            ("copy", ["--preview", src, root]),
+            ("tree", ["-aS", root]),
+            ("twig", ["-aS", root]),
+        ]
+        restricted.chmod(0)
+        try:
+            if os.access(restricted, os.R_OK):
+                self.skipTest("filesystem allows reads through mode 000")
+            for tool, args in commands:
+                with self.subTest(tool=tool, readable=False):
+                    result = run_tool(tool, args)
+                    self.assertNotEqual(result.returncode, 0, result.plain)
+                    self.assertRegex(result.plain.lower(), r"incomplete|unreadable|permission denied")
+                    self.assertFalse((root / src.name).exists())
+                    self.assertEqual(good.read_bytes(), b"x" * 13)
+        finally:
+            restricted.chmod(0o755)
+        for tool, args in commands:
+            with self.subTest(tool=tool, readable=True):
+                result = run_tool(tool, args)
+                self.assertEqual(result.returncode, 0, result.plain)
+                if tool == "unearth":
+                    self.assertRegex(result.plain, r"69(?:\.0+)?\s*B")
+                if tool == "copy":
+                    self.assertRegex(result.plain, r"Files *\| *1 *\| *2 *\|")
+                self.assertFalse((root / src.name).exists())
 
     def test_size_colours_use_raw_bytes_and_preserve_column_layout(self) -> None:
         root = self.fixture.mkdir("sizes")

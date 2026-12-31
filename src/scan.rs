@@ -1,21 +1,19 @@
 use crate::entry::EntrySnapshot;
 use crate::metadata::{EntryKind, HardlinkKey, MetadataSnapshot, metadata_snapshot};
-use jwalk::WalkDir;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
-
-type ScanPoolCache = Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>;
 
 pub use crate::discovery;
+pub mod forest;
 mod hardlinks;
 use hardlinks::HardlinkSet;
 mod levels;
 mod top_level;
-pub use levels::{DirectoryListing, physical_listing};
+mod wide;
+pub use levels::{DirectoryListing, SelectedEntry, Selection, physical_listing, scan_selected};
 pub mod walk;
 
 pub use crate::metadata::TopLevelMetadata;
@@ -72,7 +70,7 @@ impl Default for ScanRequest {
 
 pub type ScannedEntry = EntrySnapshot;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Aggregate {
     pub logical_size: u64,
     pub allocated_size: u64,
@@ -156,43 +154,11 @@ pub fn scan_top_level_directory_listing(
 }
 
 fn record_scan_error(errors: &AtomicU64) {
+    // Required by standalone consumers supporting Rust 1.88 (before try_update).
+    #[allow(deprecated)]
     let _ = errors.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(1))
     });
-}
-
-fn scan_parallelism(request: &ScanRequest) -> jwalk::Parallelism {
-    if request.symlinks == SymlinkMode::Follow || request.threads <= 1 {
-        // Followed-directory identity is deliberately resolved in stable walk
-        // order so aliases and cycles have one deterministic representative.
-        jwalk::Parallelism::Serial
-    } else {
-        static POOL: OnceLock<ScanPoolCache> = OnceLock::new();
-        let cache = POOL.get_or_init(|| Mutex::new(None));
-        let Ok(mut cached) = cache.lock() else {
-            return jwalk::Parallelism::RayonNewPool(request.threads);
-        };
-        if let Some((threads, pool)) = cached.as_ref()
-            && *threads == request.threads
-        {
-            return jwalk::Parallelism::RayonExistingPool {
-                pool: Arc::clone(pool),
-                busy_timeout: Some(Duration::from_secs(1)),
-            };
-        }
-        let Ok(pool) = rayon::ThreadPoolBuilder::new()
-            .num_threads(request.threads)
-            .build()
-        else {
-            return jwalk::Parallelism::RayonNewPool(request.threads);
-        };
-        let pool = Arc::new(pool);
-        *cached = Some((request.threads, Arc::clone(&pool)));
-        jwalk::Parallelism::RayonExistingPool {
-            pool,
-            busy_timeout: Some(Duration::from_secs(1)),
-        }
-    }
 }
 
 fn register_directory_identity(
@@ -293,207 +259,7 @@ fn add_value(target: &mut u64, value: u64) -> bool {
 }
 
 pub fn scan(request: &ScanRequest) -> ScanSnapshot {
-    let mut snapshot = ScanSnapshot {
-        complete: true,
-        ..ScanSnapshot::default()
-    };
-    if request.size_mode == SizeMode::Allocated {
-        match root_metadata(&request.root, request.symlinks) {
-            Ok(metadata) => {
-                snapshot
-                    .aggregates
-                    .entry(request.root.clone())
-                    .or_default()
-                    .allocated_size = metadata_snapshot(&metadata).allocated_size;
-            }
-            Err(_) => {
-                snapshot.complete = false;
-                snapshot.errors = snapshot.errors.saturating_add(1);
-            }
-        }
-    }
-    if request.symlinks == SymlinkMode::DoNotFollow
-        && std::fs::symlink_metadata(&request.root)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        return snapshot;
-    }
-    let seen_files = Arc::new(std::sync::Mutex::new(HashSet::<HardlinkKey>::new()));
-    let visited_dirs = Arc::new(std::sync::Mutex::new(HashSet::<HardlinkKey>::new()));
-    if request.symlinks == SymlinkMode::Follow
-        && let Ok(metadata) = root_metadata(&request.root, request.symlinks)
-    {
-        let snapshot = metadata_snapshot(&metadata);
-        if snapshot.kind == EntryKind::Directory {
-            let _ = register_directory_identity(&snapshot, &visited_dirs);
-        }
-    }
-    let max_depth = request.max_depth.unwrap_or(usize::MAX);
-    let follow_links = request.symlinks == SymlinkMode::Follow;
-    let callback_visited_dirs = Arc::clone(&visited_dirs);
-    let walker = WalkDir::new(&request.root)
-        .sort(follow_links)
-        .skip_hidden(!request.show_hidden)
-        .follow_links(follow_links)
-        .max_depth(max_depth)
-        .parallelism(scan_parallelism(request))
-        .process_read_dir(move |depth, _path, _state, children| {
-            if !follow_links || depth.is_none() {
-                return;
-            }
-            for entry in children.iter_mut().filter_map(|entry| entry.as_mut().ok()) {
-                if !entry.file_type().is_dir() {
-                    continue;
-                }
-                let Ok(metadata) = entry.metadata() else {
-                    continue;
-                };
-                if !register_directory_identity(
-                    &metadata_snapshot(&metadata),
-                    &callback_visited_dirs,
-                ) {
-                    entry.read_children_path = None;
-                }
-            }
-        });
-
-    for result in walker.into_iter() {
-        let entry = match result {
-            Ok(entry) => entry,
-            Err(_) => {
-                snapshot.complete = false;
-                snapshot.errors = snapshot.errors.saturating_add(1);
-                continue;
-            }
-        };
-        if entry.read_children_error.is_some() {
-            snapshot.complete = false;
-            snapshot.errors = snapshot.errors.saturating_add(1);
-        }
-        if entry.depth() == 0 {
-            continue;
-        }
-        if follow_links && entry.file_type().is_dir() && entry.read_children_path.is_none() {
-            continue;
-        }
-        let path = entry.path();
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata_snapshot(&metadata),
-            Err(_) => {
-                snapshot.complete = false;
-                snapshot.errors = snapshot.errors.saturating_add(1);
-                continue;
-            }
-        };
-        let include_in_aggregate = metadata.kind != EntryKind::Directory
-            && allow_hardlink(&metadata, request.hardlinks, &seen_files);
-        let scanned = ScannedEntry {
-            name: entry.file_name().to_os_string(),
-            path: path.clone(),
-            depth: entry.depth(),
-            metadata: metadata.clone(),
-        };
-        if request
-            .retain_depth
-            .is_none_or(|depth| entry.depth() <= depth)
-        {
-            snapshot.entries.push(scanned);
-        }
-        if request.size_mode != SizeMode::None || request.count_files || request.count_dirs {
-            if metadata.kind == EntryKind::Directory && request.size_mode == SizeMode::Allocated {
-                snapshot
-                    .aggregates
-                    .entry(path.clone())
-                    .or_default()
-                    .allocated_size = metadata.allocated_size;
-            }
-            let contributes = metadata.kind == EntryKind::Directory || include_in_aggregate;
-            if contributes
-                && add_to_ancestors(
-                    &mut snapshot.aggregates,
-                    &request.root,
-                    &path,
-                    &metadata,
-                    request,
-                )
-            {
-                snapshot.overflowed = true;
-            }
-        }
-    }
-    snapshot
-}
-
-fn allow_hardlink(
-    metadata: &MetadataSnapshot,
-    mode: HardlinkMode,
-    seen: &Arc<std::sync::Mutex<HashSet<HardlinkKey>>>,
-) -> bool {
-    if mode == HardlinkMode::CountEveryEntry || !metadata.is_hardlink_candidate() {
-        return true;
-    }
-    let Some(key) = metadata.hardlink_key() else {
-        return true;
-    };
-    seen.lock().map(|mut set| set.insert(key)).unwrap_or(true)
-}
-
-fn add_to_ancestors(
-    aggregates: &mut std::collections::HashMap<PathBuf, Aggregate>,
-    root: &Path,
-    path: &Path,
-    metadata: &MetadataSnapshot,
-    request: &ScanRequest,
-) -> bool {
-    let mut overflowed = false;
-    let mut current = path.parent();
-    while let Some(directory) = current {
-        let aggregate = aggregates.entry(directory.to_path_buf()).or_default();
-        match metadata.kind {
-            EntryKind::Directory => {
-                if request.count_dirs && crate::overflow::checked_add_u64(&mut aggregate.dirs, 1) {
-                    aggregate.overflowed = true;
-                    overflowed = true;
-                }
-                if request.size_mode == SizeMode::Allocated
-                    && crate::overflow::checked_add_u64(
-                        &mut aggregate.allocated_size,
-                        metadata.allocated_size,
-                    )
-                {
-                    aggregate.overflowed = true;
-                    overflowed = true;
-                }
-            }
-            EntryKind::File | EntryKind::Symlink | EntryKind::Other => {
-                if request.count_files && crate::overflow::checked_add_u64(&mut aggregate.files, 1)
-                {
-                    aggregate.overflowed = true;
-                    overflowed = true;
-                }
-                let size_overflowed = match request.size_mode {
-                    SizeMode::None => false,
-                    SizeMode::Logical => crate::overflow::checked_add_u64(
-                        &mut aggregate.logical_size,
-                        metadata.logical_size,
-                    ),
-                    SizeMode::Allocated => crate::overflow::checked_add_u64(
-                        &mut aggregate.allocated_size,
-                        metadata.allocated_size,
-                    ),
-                };
-                if size_overflowed {
-                    aggregate.overflowed = true;
-                    overflowed = true;
-                }
-            }
-        }
-        if directory == root {
-            break;
-        }
-        current = directory.parent();
-    }
-    overflowed
+    levels::snapshot(request)
 }
 
 fn root_metadata(path: &Path, symlinks: SymlinkMode) -> std::io::Result<std::fs::Metadata> {
@@ -503,14 +269,85 @@ fn root_metadata(path: &Path, symlinks: SymlinkMode) -> std::io::Result<std::fs:
     }
 }
 
-#[allow(dead_code)]
-fn _scan_duration_hint() -> Duration {
-    Duration::from_secs(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn followed_names_prefer_a_real_sibling_and_do_not_lose_dangling_links() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir(root.join("z-real")).unwrap();
+        std::fs::write(root.join("z-real/file"), b"payload").unwrap();
+        std::os::unix::fs::symlink("z-real", root.join("a-alias")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+        let request = ScanRequest {
+            root: root.to_owned(),
+            symlinks: SymlinkMode::Follow,
+            count_files: true,
+            count_dirs: true,
+            threads: 4,
+            ..Default::default()
+        };
+        let result = scan(&request);
+        assert!(result.complete);
+        let top = scan_top_level_with_metadata(&request);
+        assert!(top.complete);
+        assert!(top.children.contains_key(std::ffi::OsStr::new("z-real")));
+        assert!(!top.children.contains_key(std::ffi::OsStr::new("a-alias")));
+        assert_eq!(top.root, result.aggregates[root]);
+        assert_eq!(top.top_entries.unwrap().len(), 3);
+        assert!(
+            result
+                .entries
+                .iter()
+                .any(|e| e.path == root.join("z-real/file"))
+        );
+        assert!(result.entries.iter().any(|e| e.name == "dangling"));
+        assert_eq!(result.aggregates[root].dirs, 1);
+        assert_eq!(result.aggregates[root].files, 2);
+    }
+
+    #[test]
+    fn full_scan_counts_names_and_charges_hardlinks_per_ancestor() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for subdir in ["a", "b"] {
+            std::fs::create_dir(root.join(subdir)).unwrap();
+        }
+        let original = root.join("a/one");
+        std::fs::write(&original, b"hello").unwrap();
+        for alias in ["a/two", "b/three"] {
+            std::fs::hard_link(&original, root.join(alias)).unwrap();
+        }
+        for mode in [SizeMode::Logical, SizeMode::Allocated, SizeMode::None] {
+            for threads in [1, 4] {
+                let request = ScanRequest {
+                    root: root.into(),
+                    count_files: true,
+                    count_dirs: true,
+                    hardlinks: HardlinkMode::DeduplicateCandidates,
+                    threads,
+                    size_mode: mode,
+                    ..Default::default()
+                };
+                let snapshot = scan(&request);
+                assert!(snapshot.complete);
+                let top = scan_top_level(&request);
+                let result = &snapshot.aggregates[root];
+                assert_eq!((result.files, result.dirs), (3, 2));
+                assert_eq!(result, &top.root);
+                for (dir, names) in [("a", 2), ("b", 1)] {
+                    let child = &snapshot.aggregates[&root.join(dir)];
+                    assert_eq!(child.files, names);
+                    assert_eq!(child, &top.children[std::ffi::OsStr::new(dir)]);
+                    if mode == SizeMode::Logical {
+                        assert_eq!(child.logical_size, 5);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn listing_metadata_is_bounded_to_immediate_children() {

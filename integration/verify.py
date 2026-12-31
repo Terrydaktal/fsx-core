@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import tomllib
+import lineage
 
 
 HERE = Path(__file__).resolve().parent
@@ -20,47 +20,75 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
 
-def build_set(release, source_root, target, reuse, live_only, profile="release"):
-    binaries = {}
-    expected_core = f"git+{release['core_url']}?rev={release['core']}#{release['core']}"
+def validate_inputs(release, source_root, *, candidate=None):
+    """Validate the entire set before building or creating any release assets."""
+    resolved = {}
     for name, package in release["tools"].items():
         repo = source_root / name
+        if Path(git(repo, "rev-parse", "--show-toplevel")) != repo.resolve():
+            raise ValueError(f"{repo} is not a standalone checkout")
         revision = git(repo, "rev-parse", "HEAD")
-        if revision != package["revision"] or Path(git(repo, "rev-parse", "--show-toplevel")) != repo.resolve():
-            raise SystemExit(f"{repo} is not the checkout pinned by release-set.json")
-        lock = tomllib.loads((repo / "Cargo.lock").read_text())
-        core_sources = [row.get("source") for row in lock["package"] if row["name"] == "fsx"]
-        if core_sources != [expected_core]:
-            raise SystemExit(f"{repo} does not lock the public fsx-core revision in release-set.json")
         dirty = bool(git(repo, "status", "--porcelain=v1"))
+        if candidate is None:
+            if revision != package["revision"]:
+                raise ValueError(f"{repo} is not at the release-set.json commit")
+            if dirty:
+                raise ValueError(f"{repo}: dirty release checkout; use --candidate for development builds")
+            lineage.check_pin(repo, release)
+        resolved[name] = repo, revision, dirty
+    return resolved
+
+
+def build_set(release, source_root, target, reuse, live_only, profile="release", candidate=None):
+    if candidate and reuse:
+        raise ValueError("candidate builds require Cargo source and feature checks")
+    inputs = validate_inputs(release, source_root, candidate=candidate)
+    binaries = {}
+    receipts = {}
+    for name, package in release["tools"].items():
+        repo, revision, dirty = inputs[name]
         print(f"{name}: {revision} ({'dirty' if dirty else 'clean'})", flush=True)
         selected = package["binaries"]
         if live_only:
             selected = {key: binary for key, binary in selected.items() if key not in ("FSXD", "UNEARTHD")}
         if not reuse:
-            command = ["cargo", "build", "--locked", "--profile", profile, "--target-dir", str(target)]
+            command = ["--profile", profile, "--target-dir", str(target)]
             if live_only:
                 command += ["--no-default-features"]
             elif package.get("features"):
                 command += ["--features", ",".join(package["features"])]
             for binary in selected.values():
                 command += ["--bin", binary]
-            subprocess.run(command, cwd=repo, check=True)
+            built = lineage.build(repo, release, candidate, command, live_only)
         for key, executable in selected.items():
             binary = target / profile / executable
             if not binary.is_file() or not os.access(binary, os.X_OK):
                 raise SystemExit(f"missing executable: {binary}")
+            if not reuse and binary.resolve() not in built:
+                raise ValueError(f"not produced by this build: {binary}")
+            with binary.open("rb") as stream:
+                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            receipt = binary.with_name(binary.name + ".release.json")
+            identity = {"profile": profile, "package": package, "core": release["core"],
+                        "core_url": release["core_url"], "binary": executable,
+                        "sha256": checksum, "sqlite_free": live_only}
+            if reuse:
+                lineage.check_reuse(receipt, identity)
             info = json.loads(subprocess.check_output([str(binary), "--build-info"], text=True))
             # Cargo reports the release profile family for some custom profiles.
-            if info["git_sha"] != revision or info["profile"] not in {"release", profile}:
+            if info["git_sha"] != revision or info["git_dirty"] != dirty or info["profile"] not in {"release", profile}:
                 raise SystemExit(f"{binary} reports the wrong source revision or profile: {info}")
             expected_package = "unearth" if key == "UNEARTHD" else executable
             if info["package"] != expected_package:
                 raise SystemExit(f"{binary} reports the wrong package identity: {info}")
-            with binary.open("rb") as stream:
-                checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+            if not candidate and not reuse:
+                receipts[receipt] = identity
             print(f"  {executable}: {checksum}", flush=True)
             binaries[key] = str(binary)
+    if not candidate:
+        validate_inputs(release, source_root)
+        for path, identity in receipts.items():
+            lineage.record_build(path, identity)
     return binaries
 
 
@@ -97,29 +125,64 @@ def main():
     parser.add_argument("--source-root", type=Path, default=DEFAULT_SOURCE_ROOT,
                         help="parent of the independent Git checkouts")
     parser.add_argument("--target-dir", type=Path, help="output directory (default: integration target)")
+    parser.add_argument("--candidate", action="store_true",
+                        help="build the current app worktrees with this local core, never for release packaging")
     parser.add_argument("--reuse", action="store_true", help="test an already built release set")
     parser.add_argument("--sqlite-free", action="store_true", help="build without defaults and run live-only smoke")
+    parser.add_argument("--full", action="store_true",
+                        help="run all four CLI suites and, on indexed builds, private watcher contracts")
     parser.add_argument("--previous-fsxd", type=Path, help="test the current tools against a prior daemon release")
     parser.add_argument("--previous-twig", type=Path, help="test a prior Twig release against the current daemon")
     options = parser.parse_args()
     # A reused artifact's build metadata does not prove its feature set.
+    if options.reuse and options.candidate:
+        parser.error("--candidate cannot be combined with --reuse")
     if options.reuse and options.sqlite_free:
         parser.error("--sqlite-free requires a new build; it cannot be combined with --reuse")
     if options.sqlite_free and (options.previous_fsxd or options.previous_twig):
         parser.error("index compatibility tests require indexed builds")
-    target = options.target_dir or (HERE / "target" if not options.sqlite_free else HERE / "target/live")
+    root = HERE / "target"
+    if options.candidate:
+        root /= "candidate"
+    target = options.target_dir or (root / "live" if options.sqlite_free else root)
     binaries = build_set(json.loads((HERE / "release-set.json").read_text()),
-                         options.source_root.resolve(), target.resolve(), options.reuse, options.sqlite_free)
+                         options.source_root.resolve(), target.resolve(), options.reuse, options.sqlite_free,
+                         candidate=HERE.parent if options.candidate else None)
     env = dict(os.environ)
     env.pop("COPY_RS_RUN_SUDO_TEST", None)
+    env.pop("COPY_RS_RUN_ROOT_FAULT_TESTS", None)
+    for suite in ("test_lineage.py", "test_artifacts.py"):
+        subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
+                        "-p", suite, "-v"], env=env, cwd=HERE, check=True)
+    env.update({f"FSX_{name}_BIN": path for name, path in binaries.items()})
     if options.sqlite_free:
         live_smoke(binaries, env)
-    else:
-        env.update({f"FSX_{name}_BIN": path for name, path in binaries.items()})
-        subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
-                        "-p", "test_artifacts.py", "-v"], env=env, cwd=HERE, check=True)
-        subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
-                        "tests/output_contract", "-v"], env=env, cwd=HERE, check=True)
+    if options.full or not options.sqlite_free:
+        suites = ["discover", "-s", "tests/output_contract", "-v"]
+        if options.sqlite_free:
+            suites += ["-p", "test_cross_tool_consistency.py"]
+        subprocess.run([sys.executable, "-B", "-m", "unittest", *suites],
+                       env=env, cwd=HERE, check=True)
+    if options.full:
+        source_root = options.source_root.resolve()
+        env["COPY_RS_COPY_BIN"] = binaries["COPY"]
+        env["UNEARTH_BIN_DIR"] = str(Path(binaries["UNEARTH"]).parent)
+        for name in ("tree", "twig", "unearth", "copy"):
+            directory = source_root / name / "tests/output_contract"
+            suites = ["discover"]
+            if name == "unearth" and options.sqlite_free:
+                # Include both the plain fast path and buffered/streamed output.
+                # Failing to find the live suite must not silently run zero tests.
+                suites = sorted(path.stem for path in directory.glob("test_*.py")
+                                if path.name != "test_index_queries.py")
+                if not suites:
+                    raise ValueError(f"{directory}: no live output contracts")
+            subprocess.run([sys.executable, "-B", "-m", "unittest", *suites],
+                           env=env, cwd=directory, check=True)
+        if not options.sqlite_free:
+            subprocess.run([sys.executable, "-B", "-m", "unittest", "test_watch_contracts"],
+                           env=env, cwd=source_root / "unearth/tests", check=True)
+    if not options.sqlite_free:
         for name, prior in (("FSXD", options.previous_fsxd), ("TWIG", options.previous_twig)):
             if prior is None:
                 continue
@@ -134,4 +197,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        raise SystemExit(f"verify: {error}") from None

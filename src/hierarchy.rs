@@ -54,6 +54,11 @@ impl PathRequests {
     pub fn path(&self, id: usize) -> &Path {
         &self.paths[id]
     }
+    /// Exact membership for traversals which already carry the parent owner.
+    pub fn id(&self, path: &Path) -> Option<usize> {
+        self.ids.get(path).copied()
+    }
+
     pub fn owner(&self, path: &Path) -> Option<usize> {
         path.ancestors()
             .find_map(|ancestor| self.ids.get(ancestor).copied())

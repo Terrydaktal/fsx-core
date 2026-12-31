@@ -130,10 +130,29 @@ pub(super) fn scan_with_pool<
         let batch_size = pending.len().div_ceil(threads * 4);
         while !pending.is_empty() {
             let batch = pending.split_off(pending.len().saturating_sub(batch_size));
-            scope.spawn(move |s| descend(s, workers, batch, grain, serial, make_visit));
+            scope.spawn(move |s| descend(s, Some(workers), batch, grain, serial, make_visit));
         }
     });
     Some(pool)
+}
+
+/// For streaming producers already running inside a caller-selected Rayon pool.
+/// Use explicit stacks even on a single worker: deep trees must not consume
+/// one Rust call frame per directory. Subtrees can opt out of splitting.
+pub fn current_tasks<T: Send>(
+    root: T,
+    serial: impl Fn(&T) -> bool + Sync,
+    visit: impl Fn(&T, &mut Vec<T>) + Sync,
+) {
+    let make_visit = || &visit;
+    if serial(&root) || rayon::current_num_threads() == 1 {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            visit(&dir, &mut stack);
+        }
+        return;
+    }
+    rayon::scope(|scope| descend(scope, None, vec![root], 1, &serial, &make_visit));
 }
 
 fn visit_subtree<T>(
@@ -154,7 +173,7 @@ fn visit_subtree<T>(
 
 fn descend<'scope, T: Send + 'scope, V: FnMut(&T, &mut Vec<T>)>(
     scope: &rayon::Scope<'scope>,
-    pool: &'scope rayon::ThreadPool,
+    pool: Option<&'scope rayon::ThreadPool>,
     mut stack: Vec<T>,
     grain: usize,
     serial: &'scope (impl Fn(&T) -> bool + Sync),
@@ -164,7 +183,9 @@ fn descend<'scope, T: Send + 'scope, V: FnMut(&T, &mut Vec<T>)>(
     while !stack.is_empty() {
         // Keep siblings sharing a descriptor on one worker while other work
         // is available. Split broad subtrees when the local queue runs dry.
-        if stack.len() > grain && pool.current_thread_has_pending_tasks() == Some(false) {
+        if stack.len() > grain
+            && pool.is_none_or(|pool| pool.current_thread_has_pending_tasks() == Some(false))
+        {
             let batch = stack.split_off(stack.len() / 2);
             scope.spawn(move |s| descend(s, pool, batch, grain, serial, make_visit));
         }

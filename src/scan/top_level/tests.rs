@@ -1,13 +1,14 @@
 use super::*;
 use crate::metadata::allocated_size;
 use crate::scan::{scan_top_level, scan_top_level_directory_listing, scan_top_level_with_metadata};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
-// Independent recursive read_dir oracle. It does not use jwalk, bucket IDs,
+// Independent recursive read_dir oracle. It does not use bucket IDs,
 // worker reductions, MetadataSnapshot, or the scanner's aggregation helpers.
 fn oracle(path: &Path, request: &ScanRequest, remaining: usize) -> Aggregate {
     let mut value = Aggregate::default();
@@ -290,49 +291,38 @@ fn wide_file_listing_retains_metadata_without_file_aggregate_buckets() {
 }
 
 #[test]
-fn dormant_directory_bucket_does_not_embed_the_sharded_inode_table() {
-    // A wide root reserves one bucket even for each empty directory. This
-    // bound has slack for ordinary metadata but excludes 32 inline shards.
-    assert!(std::mem::size_of::<Bucket>() < 256);
-}
-
-#[test]
-fn worker_child_reductions_remain_bounded_and_flush_without_losing_totals() {
-    let mut registry = Registry::default();
-    for index in 0..4096 {
-        let name: Arc<OsStr> = Arc::from(OsString::from(index.to_string()));
-        registry.ids.insert(Arc::clone(&name), index);
-        registry.buckets.push(Bucket {
-            name,
-            total: Mutex::default(),
-            published: AtomicBool::new(false),
-            seen: OnceLock::new(),
+fn wide_reductions_keep_all_children_across_worker_batches() {
+    let fixture = tempfile::tempdir().unwrap();
+    for i in 0..256 {
+        let dir = fixture.path().join(i.to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("file"), b"payload").unwrap();
+    }
+    for threads in [1, 8] {
+        let result = scan_top_level(&ScanRequest {
+            root: fixture.path().to_owned(),
+            count_files: true,
+            count_dirs: true,
+            size_mode: SizeMode::Logical,
+            threads,
+            ..Default::default()
         });
-    }
-    let mut reduction = Reduction::default();
-    let value = Aggregate {
-        allocated_size: 7,
-        files: 1,
-        ..Aggregate::default()
-    };
-    for round in 0..3 {
-        for id in 0..4096 {
-            reduction.add(&registry, &value, Some((id, &value)));
-            assert!(
-                reduction.children.len() <= CHILD_REDUCTION_LIMIT,
-                "round={round} id={id}"
-            );
-        }
-    }
-    reduction.flush(&registry);
-    assert!(reduction.children.is_empty());
-    assert_eq!(
-        (reduction.root.files, reduction.root.allocated_size),
-        (12288, 12288 * 7)
-    );
-    for bucket in &registry.buckets {
-        let total = bucket.total.lock().unwrap();
-        assert_eq!((total.files, total.allocated_size), (3, 21));
+        assert!(result.complete);
+        assert_eq!(result.children.len(), 256);
+        assert_eq!(
+            (
+                result.root.files,
+                result.root.dirs,
+                result.root.logical_size
+            ),
+            (256, 256, 256 * 7)
+        );
+        assert!(
+            result
+                .children
+                .values()
+                .all(|v| (v.files, v.logical_size) == (1, 7))
+        );
     }
 }
 

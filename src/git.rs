@@ -16,6 +16,12 @@ pub struct StatusPair {
 }
 
 pub fn parse_status_pair(status: &str) -> StatusPair {
+    if matches!(status, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+        return StatusPair {
+            staged: 'U',
+            worktree: 'U',
+        };
+    }
     if status == "!!" {
         return StatusPair {
             staged: ' ',
@@ -42,6 +48,66 @@ pub fn display_status_symbol(status: char) -> char {
         '!' => 'I',
         other => other,
     }
+}
+
+/// Already displayed pairs must not be reparsed as porcelain: two
+/// independently aggregated additions do not constitute an AA conflict.
+pub type Symbols = (char, char);
+
+pub fn symbols(status: &str) -> Symbols {
+    let pair = parse_status_pair(status);
+    (
+        display_status_symbol(pair.staged),
+        display_status_symbol(pair.worktree),
+    )
+}
+
+pub fn merge_symbols(left: Symbols, right: Symbols) -> Symbols {
+    fn rank(c: char) -> u8 {
+        match c {
+            'U' => 9,
+            'D' => 8,
+            'R' => 7,
+            'C' => 6,
+            'T' => 5,
+            'M' => 4,
+            'A' => 3,
+            'N' => 2,
+            'I' => 1,
+            _ => 0,
+        }
+    }
+    fn pick(a: char, b: char) -> char {
+        std::cmp::max_by_key(a, b, |&ch| (rank(ch), ch))
+    }
+    (pick(left.0, right.0), pick(left.1, right.1))
+}
+
+/// Porcelain -z emits both sides of a rename. Both enclosing directories
+/// need the marker, even if only one side is visible in this listing.
+#[cfg(unix)]
+pub fn paths(raw: &[u8]) -> impl Iterator<Item = (Symbols, &Path)> {
+    use std::os::unix::ffi::OsStrExt;
+    records(raw).flat_map(|(xy, path, prior)| {
+        let status = symbols(xy);
+        std::iter::once(path)
+            .chain(prior)
+            .map(move |name| (status, Path::new(std::ffi::OsStr::from_bytes(name))))
+    })
+}
+
+#[test]
+fn conflicts_and_mixed_parent_statuses_are_order_independent() {
+    for xy in ["AA", "DD", "UU", "DU", "UD", "UA", "AU"] {
+        assert_eq!(symbols(xy), ('U', 'U'));
+    }
+    let entries = [symbols("A "), symbols(" D"), symbols("MM"), symbols("??")];
+    for a in entries {
+        for b in entries {
+            assert_eq!(merge_symbols(a, b), merge_symbols(b, a));
+        }
+    }
+    assert_eq!(entries.into_iter().reduce(merge_symbols), Some(('M', 'D')));
 }
 
 pub fn normalize_status(status: &str) -> char {
@@ -118,15 +184,19 @@ fn rename_source_cannot_become_a_spurious_record() {
 
 pub fn status_output(root: &Path) -> io::Result<std::process::Output> {
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args([
-        "-c",
-        "core.quotepath=false",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignored=matching",
-        "--untracked-files=all",
-    ]);
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignored=matching",
+            "--untracked-files=all",
+        ]);
     #[cfg(unix)]
     {
         capture(command, std::time::Duration::from_secs(2))

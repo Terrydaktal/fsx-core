@@ -20,7 +20,7 @@ import tempfile
 
 INTEGRATION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(INTEGRATION))
-from verify import DEFAULT_SOURCE_ROOT, build_set, git  # noqa: E402
+from verify import DEFAULT_SOURCE_ROOT, build_set, git, validate_inputs  # noqa: E402
 
 NAME = re.compile(r"[a-z][a-z0-9-]*\Z")
 GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -91,26 +91,26 @@ def snapshot(repo, destination, name):
 
 def pack(repos, target, artifact_root):
     spec = json.loads((INTEGRATION / "release-set.json").read_text())
+    core_rev = safe_name(spec["core"], GIT_SHA)
+    inputs = validate_inputs(spec, repos)
+    if git(INTEGRATION.parent, "rev-parse", "--verify", core_rev + "^{commit}") != core_rev:
+        raise ValueError("pinned core commit is unavailable")
     artifact_root.mkdir(parents=True, exist_ok=True)
     artifact = Path(tempfile.mkdtemp(prefix="release-", dir=artifact_root))
     for directory in ("bin", "debug", "source"):
         (artifact / directory).mkdir()
 
     sources, inventories = {}, {}
-    for owner, package in spec["tools"].items():
+    for owner, (repo, revision, dirty) in inputs.items():
         safe_name(owner)
-        repo = (repos / owner).resolve(strict=True)
-        revision = safe_name(package["revision"], GIT_SHA)
-        if git(repo, "rev-parse", "HEAD") != revision:
-            raise ValueError(f"{repo} is not at the pinned commit")
+        safe_name(revision, GIT_SHA)
         archive = artifact / "source" / f"{owner}.tar.gz"
         inventories[owner] = (repo, snapshot(repo, archive, owner))
         sources[owner] = {
-            "commit": revision, "dirty": bool(git(repo, "status", "--porcelain=v1")),
+            "commit": revision, "dirty": dirty,
             "build_root": str(repo), "sha256": digest(archive),
         }
 
-    core_rev = safe_name(spec["core"], GIT_SHA)
     core_archive = artifact / "source/fsx-core.tar.gz"
     with core_archive.open("xb") as stream:
         subprocess.run(["git", "-C", str(INTEGRATION.parent), "archive", "--format=tar.gz",

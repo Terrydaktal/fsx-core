@@ -37,9 +37,10 @@ impl Workload {
             (Self::Deletion, Nvme) => cpus.min(8),
             (Self::Deletion, _) => cpus.min(4),
             (Self::Listing, Nvme) if cfg!(any(target_os = "linux", target_os = "android")) => {
-                cpus.min(32)
+                cpus.min(24)
             }
-            (Self::Search { default }, _) if kind != Nvme => kind.scan_threads(default.min(cpus)),
+            (Self::Search { .. }, Nvme) => cpus.min(12),
+            (Self::Search { default }, _) => kind.scan_threads(default.min(cpus)),
             _ => kind.scan_threads(cpus.min(16)),
         }
     }
@@ -73,6 +74,13 @@ impl StorageKind {
 /// Resolve the device of a transfer endpoint, including not-yet-created
 /// destinations. Do not infer the device on permission or I/O errors.
 pub fn endpoint_device(path: &Path) -> Option<u64> {
+    endpoint_device_with_policy(path, crate::mount::FinalSymlinkPolicy::Follow)
+}
+
+fn endpoint_device_with_policy(
+    path: &Path,
+    policy: crate::mount::FinalSymlinkPolicy,
+) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -82,15 +90,84 @@ pub fn endpoint_device(path: &Path) -> Option<u64> {
             } else {
                 parent
             };
-            match probe.metadata() {
+            let meta = if parent == path && policy == crate::mount::FinalSymlinkPolicy::Preserve {
+                probe.symlink_metadata()
+            } else {
+                probe.metadata()
+            };
+            match meta {
                 Ok(meta) => return Some(meta.dev()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => break,
             }
         }
     }
-    let _ = path;
+    let _ = (path, policy);
     None
+}
+
+/// Work and telemetry can share device discovery, but must never use it as
+/// evidence that a path or inode is unchanged. Cache only for one operation.
+#[derive(Default)]
+pub struct Devices {
+    by_device: std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<Device>>>,
+}
+
+#[derive(Debug)]
+pub struct Device {
+    pub id: u64,
+    pub kind: StorageKind,
+    /// Diskstats uses partition numbers; schedulers use parent queues.
+    pub counters: Vec<(u64, u64)>,
+    pub rotational_queues: Vec<String>,
+}
+
+impl Devices {
+    pub fn endpoint(
+        &self,
+        path: &Path,
+        policy: crate::mount::FinalSymlinkPolicy,
+    ) -> Option<std::sync::Arc<Device>> {
+        let id = endpoint_device_with_policy(path, policy)?;
+        Some(self.at(path, id, policy))
+    }
+
+    pub fn at(
+        &self,
+        path: &Path,
+        id: u64,
+        policy: crate::mount::FinalSymlinkPolicy,
+    ) -> std::sync::Arc<Device> {
+        let mut devices = self.by_device.lock().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::clone(devices.entry(id).or_insert_with(|| {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                std::sync::Arc::new(linux::describe(path, id, policy))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let _ = (path, policy);
+                std::sync::Arc::new(Device {
+                    id,
+                    kind: StorageKind::Unknown,
+                    counters: Vec::new(),
+                    rotational_queues: Vec::new(),
+                })
+            }
+        }))
+    }
+
+    pub fn workers(&self, workload: Workload, path: &Path) -> usize {
+        workload.workers(
+            self.kind(path),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )
+    }
+
+    pub fn kind(&self, path: &Path) -> StorageKind {
+        self.endpoint(path, crate::mount::FinalSymlinkPolicy::Follow)
+            .map_or(StorageKind::Unknown, |d| d.kind)
+    }
 }
 
 /// Probe an existing scan root. A missing mount must not inherit its parent's
@@ -137,12 +214,46 @@ mod linux {
         ))
     }
 
+    use super::Device;
+    use crate::mount::FinalSymlinkPolicy;
+
+    fn number(id: u64) -> (u64, u64) {
+        (libc::major(id) as u64, libc::minor(id) as u64)
+    }
+
+    pub(super) fn describe(path: &Path, id: u64, policy: FinalSymlinkPolicy) -> Device {
+        let mut device = Device {
+            id,
+            kind: Unknown,
+            counters: vec![],
+            rotational_queues: vec![],
+        };
+        device.kind = resolve(path, id, policy, &mut Some(&mut device));
+        if device.counters.is_empty() && libc::major(id) != 0 {
+            device.counters.push(number(id));
+        }
+        device.counters.sort_unstable();
+        device.counters.dedup();
+        device.rotational_queues.sort_unstable();
+        device.rotational_queues.dedup();
+        device
+    }
+
     pub(super) fn probe(path: &Path, device: u64) -> StorageKind {
+        resolve(path, device, FinalSymlinkPolicy::Follow, &mut None)
+    }
+
+    fn resolve(
+        path: &Path,
+        device: u64,
+        policy: FinalSymlinkPolicy,
+        details: &mut Option<&mut Device>,
+    ) -> StorageKind {
         let mut seen = HashSet::new();
         if libc::major(device) != 0 {
-            return classify(&block(device), &mut seen);
+            return classify(&block(device), &mut seen, details);
         }
-        let Some(mount) = crate::mount::mount_for_path(path) else {
+        let Some(mount) = crate::mount::mount_for_path_with_policy(path, policy) else {
             return Unknown;
         };
         if !mount.source.starts_with("/dev") {
@@ -155,12 +266,19 @@ mod linux {
             return Unknown;
         }
         let source = block(meta.rdev());
-        if mount.filesystem == "btrfs"
+        let kind = if mount.filesystem == "btrfs"
             && let Some(devices) = btrfs_members(Path::new("/sys/fs/btrfs"), &source)
         {
-            return members(devices, &mut seen);
+            members(devices, &mut seen, details)
+        } else {
+            classify(&source, &mut seen, details)
+        };
+        if let Some(out) = details
+            && out.counters.is_empty()
+        {
+            out.counters.push(number(meta.rdev()));
         }
-        classify(&source, &mut seen)
+        kind
     }
 
     fn btrfs_members(sys: &Path, source: &Path) -> Option<fs::ReadDir> {
@@ -178,11 +296,12 @@ mod linux {
     fn members(
         devices: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
         seen: &mut HashSet<PathBuf>,
+        details: &mut Option<&mut Device>,
     ) -> StorageKind {
         let mut kind = None;
         for entry in devices {
-            let child = entry.map_or(Unknown, |e| classify(&e.path(), seen));
-            if child == Hdd {
+            let child = entry.map_or(Unknown, |e| classify(&e.path(), seen, details));
+            if child == Hdd && details.is_none() {
                 return Hdd;
             }
             kind = Some(kind.map_or(child, |prev| child.combine(prev)));
@@ -190,35 +309,60 @@ mod linux {
         kind.unwrap_or(Unknown)
     }
 
-    fn classify(link: &Path, seen: &mut HashSet<PathBuf>) -> StorageKind {
-        let Ok(mut dev) = link.canonicalize() else {
+    fn classify(
+        link: &Path,
+        seen: &mut HashSet<PathBuf>,
+        details: &mut Option<&mut Device>,
+    ) -> StorageKind {
+        let Ok(raw) = link.canonicalize() else {
             return Unknown;
         };
-        if dev.join("partition").exists() {
-            dev.pop();
-        }
-        if seen.len() >= 32 || !seen.insert(dev.clone()) {
+        let dev = if raw.join("partition").exists() {
+            raw.parent().unwrap_or(&raw)
+        } else {
+            &raw
+        };
+        if seen.len() >= 32 || !seen.insert(dev.to_owned()) {
             return Unknown;
         }
-        let result = classify_node(&dev, seen);
-        seen.remove(&dev);
+        let result = classify_node(dev, &raw, seen, details);
+        seen.remove(dev);
         result
     }
 
-    fn classify_node(dev: &Path, seen: &mut HashSet<PathBuf>) -> StorageKind {
+    fn classify_node(
+        dev: &Path,
+        raw: &Path,
+        seen: &mut HashSet<PathBuf>,
+        details: &mut Option<&mut Device>,
+    ) -> StorageKind {
         // A mapper's own queue cannot tell SATA from NVMe. Resolve LUKS,
         // LVM and RAID down to their devices before considering that queue.
         if let Ok(devices) = fs::read_dir(dev.join("slaves")) {
             let mut devices = devices.peekable();
             if devices.peek().is_some() {
-                return members(devices, seen);
+                return members(devices, seen, details);
             }
+        }
+        if let Some(out) = details
+            && let Ok(raw_id) = fs::read_to_string(raw.join("dev"))
+            && let Some((major, minor)) = raw_id.trim().split_once(':')
+            && let (Ok(major), Ok(minor)) = (major.parse(), minor.parse())
+        {
+            out.counters.push((major, minor));
         }
         let Ok(value) = fs::read_to_string(dev.join("queue/rotational")) else {
             return Unknown;
         };
         match value.trim() {
-            "1" => Hdd,
+            "1" => {
+                if let Some(out) = details
+                    && let Some(name) = dev.file_name().and_then(|s| s.to_str())
+                {
+                    out.rotational_queues.push(name.to_owned());
+                }
+                Hdd
+            }
             "0" if dev
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().starts_with(b"nvme")) =>
@@ -255,20 +399,38 @@ mod linux {
             fs::create_dir(dm.join("slaves")).unwrap();
             symlink(&part, dm.join("slaves/nvme0n1p1")).unwrap();
             let mut seen = HashSet::new();
-            assert_eq!(classify(&dm, &mut seen), Nvme);
-            assert_eq!(classify(&ssd, &mut seen), Ssd);
+            assert_eq!(classify(&dm, &mut seen, &mut None), Nvme);
+            assert_eq!(classify(&ssd, &mut seen, &mut None), Ssd);
             let sys = root.join("btrfs");
             let devices = sys.join("uuid/devices");
             fs::create_dir_all(&devices).unwrap();
             symlink(&dm, devices.join("dm-1")).unwrap();
             symlink(&hdd, devices.join("sdb")).unwrap();
-            assert_eq!(members(btrfs_members(&sys, &dm).unwrap(), &mut seen), Hdd);
+            assert_eq!(
+                members(btrfs_members(&sys, &dm).unwrap(), &mut seen, &mut None),
+                Hdd
+            );
             symlink(&hdd, dm.join("slaves/sdb")).unwrap();
-            assert_eq!(classify(&dm, &mut seen), Hdd);
-            assert_eq!(classify(&root.join("missing"), &mut seen), Unknown);
+            fs::write(part.join("dev"), "259:1\n").unwrap();
+            fs::write(hdd.join("dev"), "8:16\n").unwrap();
+            let mut detail = Device {
+                id: 0,
+                kind: Unknown,
+                counters: vec![],
+                rotational_queues: vec![],
+            };
+            assert_eq!(classify(&dm, &mut seen, &mut Some(&mut detail)), Hdd);
+            detail.counters.sort_unstable();
+            assert_eq!(detail.counters, [(8, 16), (259, 1)]);
+            assert_eq!(detail.rotational_queues, ["sdb"]);
+            assert_eq!(classify(&dm, &mut seen, &mut None), Hdd);
+            assert_eq!(
+                classify(&root.join("missing"), &mut seen, &mut None),
+                Unknown
+            );
             fs::create_dir(ssd.join("slaves")).unwrap();
             symlink(&ssd, ssd.join("slaves/sdc")).unwrap();
-            assert_eq!(classify(&ssd, &mut seen), Unknown);
+            assert_eq!(classify(&ssd, &mut seen, &mut None), Unknown);
         }
     }
 }
@@ -290,6 +452,31 @@ mod tests {
             super::endpoint_device(std::path::Path::new("")),
             super::endpoint_device(std::path::Path::new("."))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_cache_preserves_link_policy_and_expires_with_owner() {
+        use super::Devices;
+        use crate::mount::FinalSymlinkPolicy::{Follow, Preserve};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink("/proc", &link).unwrap();
+        let devices = Devices::default();
+        let containing = devices.endpoint(tmp.path(), Follow).unwrap();
+        assert!(Arc::ptr_eq(
+            &containing,
+            &devices.endpoint(&link, Preserve).unwrap()
+        ));
+        assert_eq!(
+            devices.endpoint(&link, Follow).map(|d| d.id),
+            super::endpoint_device(std::path::Path::new("/proc"))
+        );
+        assert!(!Arc::ptr_eq(
+            &containing,
+            &Devices::default().endpoint(tmp.path(), Follow).unwrap()
+        ));
     }
 
     #[test]

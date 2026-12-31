@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/build"))
 import artifacts  # noqa: E402
@@ -55,6 +56,13 @@ class ArtifactSourceTests(unittest.TestCase):
         self.retrieve_fsxd()
         self.assertEqual({entry.name for entry in self.destination.iterdir()}, {"unearth", "fsx-core"})
         self.assertEqual((self.destination / "unearth/Cargo.toml").read_text(), "unearth")
+
+    def test_failed_preflight_creates_no_artifact_directory(self):
+        artifacts_dir = self.root / "unpublished"
+        with patch.object(artifacts, "validate_inputs", side_effect=ValueError("dirty release")):
+            with self.assertRaisesRegex(ValueError, "dirty release"):
+                artifacts.pack(self.root, self.root / "target", artifacts_dir)
+        self.assertFalse(artifacts_dir.exists())
 
     def test_rejects_a_binary_paired_with_the_wrong_owner(self):
         self.document["binaries"]["fsxd"]["owner"] = "copy"

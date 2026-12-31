@@ -37,7 +37,9 @@ The crate provides:
 - stable metadata snapshots with explicit logical and allocated-size semantics;
 - lexical path normalization and missing-leaf path resolution;
 - storage detection and automatic worker limits for recursive scans;
-- bounded top-level or fully retained recursive filesystem scanning with optional aggregation;
+- depth-bounded listings, filterable snapshots and overlapping-root scans;
+- Linux process identity, owner leases and clean-generation checks;
+- raw NTFS record validation for logical totals and count-only listings;
 - candidate-only hard-link accounting and symlink-cycle protection;
 - batched clean-index recursive statistics for a root and its visible children;
 - Git-ignore matching and porcelain status parsing;
@@ -70,13 +72,28 @@ probe uses mount information and sysfs, including Btrfs members, partitions
 and stacked devices such as LUKS. Rotational media use a single scan worker.
 Use `storage::Workload` for automatic settings, never to override a user limit.
 Metadata scans cap SSD and NVMe at 8 and 16 workers. Linux/Android NVMe
-listings can use 32. NTFS record traversal uses at most 4 and deletion at
+listings can use 24. NTFS record traversal uses at most 4 and deletion at
 most 8. These hints never change index freshness checks or exclude paths.
+
+Reuse `storage::Devices` for one operation to avoid repeating block-device
+probes across planning, transfer and telemetry. `mount::MountTable::cached`
+is a short-lived scheduling hint; use `fresh` for a new topology check,
+including before attempting raw NTFS reads. Allocation comes from the
+driver, not an MFT estimate. Missing records or unverified references
+require live traversal.
 
 `scan::walk::fold_files` reduces regular files without building a path for
 each one. It skips unreadable entries; use `read_for_metadata` or
 `walk_scoped` for callers that must report or reject incomplete scans.
-`scan::physical_listing` retains visible levels only. Tree uses the clean
+`scan::physical_listing` retains visible levels only. `scan::scan_selected`
+accepts a per-name `Selection` (skip, leaf or visit) and an entry projection.
+Both use the same per-ancestor accounting as the full snapshot. A hardlink
+adds one name per occurrence but contributes allocated bytes only once per
+ancestor when deduplication is on. `scan::forest::measure` handles overlapping
+requests without separately walking every requested subtree. Select payload,
+regular-file counts or allocated sizes according to the caller's policy.
+
+Tree uses the clean
 index for unfiltered listings up to depth four and otherwise reads live metadata.
 Indexed directory counts include the root; physical listing counts do not.
 `snapshot` provides SQLite-free path discovery and validated streaming for
@@ -86,18 +103,24 @@ Friz. Snapshot and listing results do not authorize deletion.
 ## Project Structure
 
 ```text
-fsx/
+fsx-core/
 ├── Cargo.toml
+├── integration/       cross-tool verification, release and benchmark tools
 ├── README.md
 └── src/
-    ├── lib.rs          public API and integration tests
+    ├── lib.rs          public API and shared feature gates
+    ├── tests.rs        end-to-end scan contracts
+    ├── process.rs      process start/boot identity and heartbeat validation
+    ├── lease.rs        private-file checks and advisory locks
     ├── entry.rs        shared path/depth/metadata entry snapshots
     ├── metadata.rs     logical/allocated metadata snapshots and inode keys
     ├── index.rs        freshness and batched exact recursive index aggregates
     ├── mount.rs        Linux mount topology lookup
+    ├── ntfs.rs         checked MFT subtree accounting and count-only listings
     ├── storage.rs      storage classification and scan worker limits
     ├── path.rs         lexical and missing-leaf path operations
     ├── scan.rs         bounded traversal and recursive aggregation
+    ├── scan/           discovery, selected levels, forest, physical and wide walks
     ├── ignore.rs       Git-ignore matching
     ├── git.rs          Git porcelain status parsing
     ├── terminal.rs     escaping, file URIs, and OSC 8 links

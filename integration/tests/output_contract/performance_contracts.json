@@ -1,15 +1,57 @@
 {
   "scope": "Follow-up speed audit: preserve file selection, output, index freshness and transfer safety.",
   "matrix": {
-    "linux": ["independent release", "per-package all features", "SQLite-free Twig and Unearth", "prior/current index compatibility"],
+    "linux": ["independent release", "per-package all features", "SQLite-free Tree, Twig and Unearth", "prior/current index compatibility", "private inotify daemon", "Qt offscreen", "diagnostic-only Copy failpoints"],
     "android": ["standalone cross-build", "device smoke for Copy publication and buffered fallback"]
   },
   "contracts": [
     {
+      "id": "REF-SCOPE",
+      "owner": "fsx-core/tree/twig/unearth",
+      "contract": "Bounded directory totals match full snapshots. Hardlink aliases count as names and charge the shared bytes once per ancestor. Dangling links are visible, and a followed real sibling wins over its alias.",
+      "checks": ["../src/scan.rs", "../src/tests.rs", "../src/scan/levels/selected.rs", "../src/scan/levels.rs", "../src/scan/top_level/tests.rs", "../src/scan/forest.rs", "../../tree/src/tests.rs", "../../twig/src/fsx_scan.rs"]
+    },
+    {
+      "id": "REF-COVERAGE",
+      "owner": "fsx-core/unearth/fsxd",
+      "contract": "A new process, dirty generation, changed alias, stale heartbeat, contended refresh, or stale database transaction cannot silently reuse another owner's proof.",
+      "checks": ["../src/process.rs", "../src/index/requested.rs", "../src/index/requested/tests.rs", "../../unearth/src/app/index/query_lock.rs", "../../unearth/src/app/watcher/tests.rs", "../../unearth/tests/output_contract/test_index_queries.py"]
+    },
+    {
+      "id": "REF-NTFS",
+      "owner": "fsx-core/twig/unearth",
+      "contract": "Raw NTFS counts and logical bytes use the same record checks. Missing or stale records, unexpected devices, reparse points, bind subtrees and partial scans must fall back to the driver. The read-only image test requires FSX_NTFS_TEST_IMAGE.",
+      "checks": ["../src/ntfs.rs", "../src/ntfs/listing.rs", "../../twig/src/fsx_scan.rs", "../../unearth/src/app/aggregate.rs"]
+    },
+    {
+      "id": "REF-PLAN",
+      "owner": "copy",
+      "contract": "Source and destination scans share traversal and keep native manifest paths. Type conflicts cannot offset unrelated file counts. Only planned publication names are used for cleanup. Backup aliases share a new inode and read-only parent modes are restored after writing their children.",
+      "checks": ["../../copy/tests/output_contract/test_copy_preview.py", "../../copy/src/plan/scanner/tests.rs", "../../copy/src/transfer/copy_engine/tests.rs", "../../copy/src/transfer/cleanup.rs", "../../copy/tests/test_copy_faults.py"]
+    },
+    {
+      "id": "REF-PARITY",
+      "owner": "fsx-core/tree/twig/unearth/copy",
+      "contract": "Compare actual entry types, Git parent statuses, terminal colours and partial totals across commands in one private fixture.",
+      "checks": ["tests/output_contract/test_cross_tool_consistency.py", "tests/output_contract/test_indexed_stats.py"]
+    },
+    {
+      "id": "REF-RESOURCES",
+      "owner": "fsx-core/integration",
+      "contract": "Check overlapping requests, database-open attempts, sibling stats and worker creation separately from timing medians. Check output before trusting timing results.",
+      "checks": ["tools/build/resource_checks.py", "tools/build/performance-regressions.py"]
+    },
+    {
+      "id": "REF-SOURCE",
+      "owner": "fsx-core/integration",
+      "contract": "Verify the compiled core source and feature set, reject dirty releases and mismatched reuse receipts, and validate retrieved archives against the binary owner's commit.",
+      "checks": ["lineage.py", "rollout.py", "tests/test_lineage.py", "tests/test_artifacts.py"]
+    },
+    {
       "id": "PERF-TREE-SELECTION",
       "owner": "tree",
       "contract": "Metadata needed only for display is fetched after selection. Sort keys, classifiers, colours, summaries, error handling and ordering remain correct.",
-      "checks": ["../../tree/tests/output_contract/test_tree_output.py", "../../tree/src/main.rs"]
+      "checks": ["../../tree/tests/output_contract/test_tree_output.py", "../../tree/src/scan.rs", "../../tree/src/build.rs"]
     },
     {
       "id": "PERF-LIVE-SIZES",
@@ -27,13 +69,13 @@
       "id": "PERF-INDEX-WATCH",
       "owner": "fsxd",
       "contract": "Reconciliation and watch removal are scoped to the requested component subtree, including lossless names, case-distinct siblings and the root special case. Metadata is still validated at publication and build output remains searchable.",
-      "checks": ["../../unearth/src/app/watcher.rs", "tests/output_contract/test_indexed_stats.py"]
+      "checks": ["../../unearth/src/app/watcher/batch.rs", "tests/output_contract/test_indexed_stats.py"]
     },
     {
       "id": "PERF-INDEX-ROWS",
       "owner": "unearth/fsxd",
       "contract": "Selective and broad recent queries return the same filtered and ordered rows and limits. Classification and colour share a live mode lookup without changing output, link handling or first-row streaming.",
-      "checks": ["../../unearth/src/app/index/query.rs", "../../unearth/src/app/presentation.rs", "../../unearth/tests/output_contract/test_unearth_output.py", "../../unearth/tests/output_contract/test_unearth_streaming.py"]
+      "checks": ["../../unearth/src/app/index/query/recent.rs", "../../unearth/src/app/presentation/style.rs", "../../unearth/tests/output_contract/test_unearth_output.py", "../../unearth/tests/output_contract/test_unearth_streaming.py"]
     },
     {
       "id": "PERF-COPY-COUNTS",
@@ -46,6 +88,72 @@
       "owner": "copy",
       "contract": "Reuse only invocation-local device facts and an owned staging descriptor. Buffered fallback writes the correct EOF; cancellation, errors, symlink substitutions and failed publication never weaken rollback or durability.",
       "checks": ["../../copy/src/transfer/copy_engine.rs", "../../copy/tests/test_copy_cli.py", "../../copy/tests/test_copy_faults.py", "../../copy/tests/test_copy_journal.py"]
+    },
+    {
+      "id": "WATCH-RECOVERY",
+      "owner": "unearth/fsxd",
+      "contract": "Private watcher: restart cannot resurrect offline deletions; moves, replacement and parent metadata converge after the cookie deadline. Overlap is refused. Orphan names are reclaimed without losing live rows. Stale-owner state and diagnostics commit together to the same database.",
+      "checks": ["../../unearth/tests/test_watch_contracts.py", "../../unearth/src/app/watch_maintenance.rs", "../../unearth/src/app/index/storage.rs"]
+    },
+    {
+      "id": "LIVE-MATCH",
+      "owner": "unearth",
+      "contract": "Live and indexed results agree for escaped names, wildcard, regex, filters, case and recursion. Deadline and output errors do not publish partial raw caches.",
+      "checks": ["../../unearth/tests/test_watch_contracts.py", "../../unearth/tests/output_contract/test_index_queries.py", "../../unearth/tests/output_contract/test_unearth_timeout.py", "../../unearth/tests/output_contract/test_plain_live.py", "../../unearth/tests/output_contract/test_unearth_streaming.py", "../src/scan/walk.rs"]
+    },
+    {
+      "id": "WATCH-LINKS",
+      "owner": "unearth/fsx-core/tree/twig",
+      "contract": "Update every alias; check known outside groups, including moves back into coverage. New external links have bounded inotify coverage. Free guards before sacrificing directory coverage.",
+      "checks": ["../../unearth/src/app/watcher.rs", "../../unearth/tests/test_watch_contracts.py", "../src/index.rs"]
+    },
+    {
+      "id": "CACHE-GENERATION",
+      "owner": "fsx-core",
+      "contract": "The raw file and directory lists switch generations together; failed publication does not replace valid output; concurrent writers cannot take an active generation lock.",
+      "checks": ["../src/path_cache.rs"]
+    },
+    {
+      "id": "COPY-PLAN",
+      "owner": "copy",
+      "contract": "Preview and progress count shared payloads once, except independent writes through destination symlinks. Honor collision direction and revalidate names, source identities, rollback and publication before deleting originals.",
+      "checks": ["../../copy/tests/test_integrity.py", "../../copy/tests/test_copy_faults.py", "../../copy/src/transfer/copy_engine.rs"]
+    },
+    {
+      "id": "DIRECTORY-UTILITIES",
+      "owner": "datemap/daterepair/dirsize/inspect",
+      "contract": "Wide flat and nested trees preserve regular-file counts, ignore symlink descent and report read/output errors. Date repair is bottom-up, idempotent and cannot infer a time from an incomplete subtree.",
+      "checks": ["tests/test_small_tools.py", "../src/scan/wide.rs"]
+    },
+    {
+      "id": "LINKS-AND-CLEANUP",
+      "owner": "symlinks/trash/uvcache",
+      "contract": "Restrict scope of repointing, abort incomplete enumeration, reject changed identities, symlinked archives or incompatible deduplication metadata. Interrupted account initialization is recoverable.",
+      "checks": ["../../symlinks/tests/test_repoint.py", "../../trash/src/trash/users/init.rs", "../../trash/tests/e2e/namespace.sh", "../../uvcache/tests/discovery.rs"]
+    },
+    {
+      "id": "SEARCH-CLIENT",
+      "owner": "friz",
+      "contract": "Live-only requests keep the source live; a failing source cannot return an old selection. Snapshot eligibility and selection are stable for unchanged data.",
+      "checks": ["../../friz/tests/test_unearth_source.py", "../../friz/src/state.rs", "../../friz/src/source.rs"]
+    },
+    {
+      "id": "CONTENT-SEARCH",
+      "owner": "g",
+      "contract": "Counts distinguish raw names. Dense search batches results, propagates write failure, and does not create or truncate default logs.",
+      "checks": ["../../g/tests/cli.rs", "../../g/src/matching.rs"]
+    },
+    {
+      "id": "GNU-ROUTING",
+      "owner": "find2fd/grep2rg",
+      "contract": "Bound discovery and buffered output without changing raw data, traversal ordering or fallback status. Exercise long records, concurrent spills, malformed inputs and reference comparisons.",
+      "checks": ["../../find2fd/rust/src/tests.rs", "../../grep2rg/rust/src/tests.rs", "../../find2fd/rust/tests/gnu_oracle.rs", "../../grep2rg/rust/tests/gnu_oracle.rs"]
+    },
+    {
+      "id": "DUST-SCAN",
+      "owner": "dust",
+      "contract": "Both Rust scanners use one JSONL protocol; the Qt client handles partial rows, invalid data, cancellation and restart without blocking the UI. Test on private fixtures only.",
+      "checks": ["../../dust/dust/tests/scan_test.cpp", "../../dust/scanner/tests/verification.json", "../../dust/quick_scanner/src/main.rs"]
     },
     {
       "id": "MIGRATION-RELEASE-SET",
